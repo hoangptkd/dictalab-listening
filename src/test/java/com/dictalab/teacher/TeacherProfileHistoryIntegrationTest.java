@@ -5,6 +5,8 @@ import com.dictalab.repository.AppUserRepository;
 import com.dictalab.security.DictaLabPrincipal;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -148,6 +150,29 @@ class TeacherProfileHistoryIntegrationTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"FOUNDATION", "SPEAKING"})
+    void productiveEvidenceRejectsAReasonThatOnlyDescribesTheLearnersLanguageChoice(String skill) throws Exception {
+        String session = session(owner, id(), BASE_TIME, "Introducing yourself", null);
+        String quote = "Can you explain the word order?";
+        String turn = learner(session, 1, quote + " Em chưa hiểu câu này.", id());
+        summarize(session, evidence(skill, "BEGINNER", "DAILY_LIFE", Map.of("turnId", turn, "quote", quote,
+                "reason", "Người học sử dụng tiếng Việt để yêu cầu giải thích cấu trúc câu.")));
+        assertThat(countObservations(session)).isZero();
+        expectLevel(skill, "UNASSESSED", 0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"FOUNDATION", "SPEAKING"})
+    void productiveEvidenceAcceptsASpecificFeatureQuotedFromABilingualTurn(String skill) {
+        String session = session(owner, id(), BASE_TIME, "Interview", null);
+        String quote = "I led a team last year";
+        String turn = learner(session, 1, quote + ". Câu này có tự nhiên không?", id());
+        summarize(session, evidence(skill, "DEVELOPING", "JOB_INTERVIEW", Map.of("turnId", turn, "quote", quote,
+                "reason", "The simple past in ‘" + quote + "’ places the experience in time.")));
+        assertThat(countObservations(session)).isEqualTo(1);
+    }
+
     @Test
     void listeningUsesAGradedCheckOrVerifiableResponseAndSkipsUnheardEvidence() throws Exception {
         String shop = session(owner, id(), BASE_TIME, "Shop", null);
@@ -265,7 +290,8 @@ class TeacherProfileHistoryIntegrationTest {
 
     private tools.jackson.databind.JsonNode speakingObservation(String session, String context, String level, String spoken, String focus) {
         String turnId = db.queryForObject("SELECT id FROM teacher_turns WHERE session_id=?", String.class, session);
-        return evidence("SPEAKING", level, context, Map.of("turnId", turnId, "quote", spoken)).put("nextFocus", focus);
+        return evidence("SPEAKING", level, context, Map.of("turnId", turnId, "quote", spoken,
+                "reason", "Practiced forming a complete sentence: " + spoken)).put("nextFocus", focus);
     }
 
     private tools.jackson.databind.node.ObjectNode evidence(String skill, String level, String context, Map<String, String> fields) {

@@ -270,6 +270,7 @@ class TeacherProfile {
         String turnId = uuid(field(raw, "turnId", 36));
         String quote = field(raw, "quote", 300);
         if (turnId == null || quote == null || quote.length() < 5 || evidenceKey(quote) == null) return null;
+        if ((skill == Skill.FOUNDATION || skill == Skill.SPEAKING) && !reason.contains(quote)) return null;
         var turns = db.queryForList("""
                 SELECT t.turn_text, s.id AS source_id
                 FROM teacher_turns t LEFT JOIN teacher_turns s ON s.id=? AND s.session_id=t.session_id

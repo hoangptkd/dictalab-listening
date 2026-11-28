@@ -118,7 +118,7 @@ class TeacherVoiceIntegrationTest {
             entered.countDown();
             if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("fixture timeout");
             return json.readTree("""
-                    {"outcome":"PARTIAL","explanationVi":"Đúng địa điểm, nhưng thiếu thời gian."}
+                    {"outcome":"PARTIAL","answerVi":"Thư viện lúc 9 giờ","explanationVi":"Đúng địa điểm, nhưng thiếu thời gian."}
                     """);
         });
         var pool = Executors.newSingleThreadExecutor();
@@ -139,12 +139,14 @@ class TeacherVoiceIntegrationTest {
     }
 
     @Test void shortAnswerAutoResumesAndSummaryCountsOnlyTheFinalDecision() throws Exception {
+        var draft = check("SHORT");
+        ((tools.jackson.databind.node.ObjectNode) draft.path("check")).put("answerVi", "Thư viện");
         when(ai.reply(eq(owner.getId()), eq(true), anyMap())).thenReturn(
                 json.readTree("""
                         {"spokenText":"Where are you going today?","language":"en"}
-                        """), check("SHORT"));
+                        """), draft);
         when(ai.grade(eq(owner.getId()), any(), eq("Ở thư viện"))).thenReturn(json.readTree("""
-                {"outcome":"PARTIAL","explanationVi":"Đúng địa điểm, còn thiếu giờ hẹn."}
+                {"outcome":"PARTIAL","answerVi":"Thư viện lúc 9 giờ","explanationVi":"Đúng địa điểm, còn thiếu giờ hẹn."}
                 """));
         when(ai.summarize(eq(owner.getId()), anyMap())).thenReturn(json.readTree("""
                 {"strengths":["Nhận ra địa điểm."],"improvements":[],"knowledge":[],
@@ -161,6 +163,7 @@ class TeacherVoiceIntegrationTest {
                 Map.of("requestId", id(), "action", "SUBMIT", "answerVi", "Ở thư viện"), 200);
         assertThat(as(result, "phase")).isEqualTo("LEARNER");
         assertThat(result.path("feedback").path("outcome").asText()).isEqualTo("PARTIAL");
+        assertThat(result.path("feedback").path("answerVi").asText()).isEqualTo("Thư viện lúc 9 giờ");
         request(base + "/end", null, 200);
         org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8)).untilAsserted(() -> {
             sessions.recover();
@@ -176,6 +179,20 @@ class TeacherVoiceIntegrationTest {
                         "outcome", "PARTIAL", "question", active.path("check").path("question").asText(),
                         "sourceQuote", SOURCE, "explanationVi", "Đúng địa điểm, còn thiếu giờ hẹn."))
                         .equals(context.get("submittedChecks"))));
+    }
+
+    @Test void quizAlreadyReadAloudDoesNotOpenAfterPlayback() throws Exception {
+        var draft = (tools.jackson.databind.node.ObjectNode) check("SHORT");
+        draft.put("spokenText", SOURCE + " " + draft.path("check").path("question").asText());
+        when(ai.reply(eq(owner.getId()), eq(true), anyMap())).thenReturn(draft);
+        var start = start("TEACHER");
+        var base = PATH + "/" + as(start, "sessionId");
+        play(base, as(start, "turnId"));
+        var reply = upload(base, id(), wav());
+        var state = play(base, as(reply, "turnId"));
+        assertThat(as(state, "phase")).isEqualTo("LEARNER");
+        assertThat(state.path("check").isNull()).isTrue();
+        request(base + "/end", null, 200);
     }
 
     @Test void freeSuppressesChecksAndReaperNeverRestoresAClosedSession() throws Exception {

@@ -236,7 +236,8 @@ State resolve(long user, String sessionId, String checkId, UUID request, String 
             if (!skip && (mcq ? !answer.isEmpty() || !validChoice : answer.isEmpty() || !choice.isEmpty())) throw invalid();
             String outcome = skip ? "SKIPPED" : !mcq ? GRADING
                     : choice.equals(check.path("correctId").asText()) ? "CORRECT" : "INCORRECT";
-            String feedback = GRADING.equals(outcome) || skip ? null : feedback(outcome, check, null);
+            String feedback = GRADING.equals(outcome) || skip ? null
+                    : feedback(outcome, check.path("answerVi").asText(), check.path("explanationVi").asText());
             String saved = skip ? null : mcq ? choice : answer;
             db.update("UPDATE teacher_checks SET status=?,resolve_request=?,resolve_fingerprint=?,answer=?,feedback=? WHERE id=?",
                     outcome, request.toString(), fingerprint, saved, feedback, checkId);
@@ -245,20 +246,23 @@ State resolve(long user, String sessionId, String checkId, UUID request, String 
         });
         if (grading == null) return state(user, sessionId);
         String outcome = "UNGRADED";
+        String expectedAnswer = grading.path("answerVi").asText();
         String explanation = "Chưa chấm được câu trả lời này.";
         try {
             JsonNode grade = ai.grade(user, grading, answer);
             String candidate = field(grade, "outcome", 10);
+            String reference = field(grade, "answerVi", 240);
             String details = field(grade, "explanationVi", 240);
-            if (Set.of("CORRECT", "PARTIAL", "INCORRECT").contains(candidate) && !details.isEmpty()) {
+            if (Set.of("CORRECT", "PARTIAL", "INCORRECT").contains(candidate) && !reference.isEmpty() && !details.isEmpty()) {
                 outcome = candidate;
+                expectedAnswer = reference;
                 explanation = details;
             }
         } catch (RuntimeException unavailable) {
             // Unknown provider outcomes stay ungraded.
         }
         String finalOutcome = outcome;
-        String detail = feedback(outcome, grading, explanation);
+        String detail = feedback(outcome, expectedAnswer, explanation);
         transaction(() -> {
             var row = lock(user, sessionId);
             if (GRADING.equals(row.get("phase")) && db.update("""
@@ -495,6 +499,7 @@ private Map<String, Integer> counts(String id) {
         String questionLower = question.toLowerCase(Locale.ROOT);
         if (!Set.of("MCQ", "SHORT").contains(kind) || source.length() < 8 || !spoken.contains(source)
                 || question.isEmpty() || answer.isEmpty() || explanation.isEmpty()
+                || spoken.toLowerCase(Locale.ROOT).contains(questionLower)
                 || questionLower.contains(sourceLower) || questionLower.contains(answer.toLowerCase(Locale.ROOT))) return null;
         var options = new ArrayList<Map<String, String>>();
         String correct = field(value, "correctId", 1);
@@ -515,9 +520,8 @@ private Map<String, Integer> counts(String id) {
                 "explanationVi", explanation, "correctId", correct, "options", options));
     }
 
-    private String feedback(String outcome, JsonNode check, String explanation) {
-        return json.writeValueAsString(Map.of("outcome", outcome, "answerVi", check.path("answerVi").asText(),
-                "explanationVi", explanation == null ? check.path("explanationVi").asText() : explanation));
+    private String feedback(String outcome, String answer, String explanation) {
+        return json.writeValueAsString(Map.of("outcome", outcome, "answerVi", answer, "explanationVi", explanation));
     }
 
     private State failTurn(long user, String id, String learnerId, String notice) {

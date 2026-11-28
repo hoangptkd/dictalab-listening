@@ -2,7 +2,7 @@
 
 AI Teacher và Free Conversation dùng chung một phiên thoại theo lượt tại /ai-teacher. Hồ sơ và transcript đã đóng nằm trong Core. Gemini đã cấu hình trong DictaLab nhận dạng giọng nói và tạo phản hồi có cấu trúc. Cartesia tạo WAV. Listening Check phát lại buffer của chính lượt Teacher đã nghe. Lượt thường gọi nhận dạng, sinh lời đáp và tổng hợp giọng mỗi bước một lần. Replay, MCQ và Skip xử lý tại trình duyệt hoặc Core. Short Answer có một lần gọi chấm ý. Tổng kết và quan sát hồ sơ dùng chung một lần gọi khi phiên có bằng chứng.
 
-Tổng kết và Learning Profile dùng kết quả chấm ý của Listening Check làm bằng chứng nghe hiểu. Câu trả lời viết bằng tiếng Việt và yêu cầu giải thích bằng tiếng Việt đều hợp lệ. Chỉ góp ý về kỹ năng khi có bằng chứng ngoài việc chọn ngôn ngữ.
+Tổng kết và Learning Profile dùng kết quả chấm ý của Listening Check làm bằng chứng nghe hiểu. Khi chấm câu trả lời ngắn, Gemini đối chiếu từng ý trong câu hỏi với đoạn đã phát. Nếu câu hỏi yêu cầu cả nơi đến và giờ đi, trả lời đúng một ý được tính đúng một phần. Câu trả lời viết bằng tiếng Việt và yêu cầu giải thích bằng tiếng Việt đều hợp lệ. Nhận xét về diễn đạt hoặc nền tảng ngôn ngữ cần dẫn cụm tiếng Anh cụ thể học viên đã nói.
 
 ## Cấu hình thử nghiệm
 
