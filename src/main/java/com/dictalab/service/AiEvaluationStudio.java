@@ -331,11 +331,14 @@ public class AiEvaluationStudio {
         } catch (Halted stopped) { run.put("status", "CANCELLED");
         } catch (Exception error) { run.put("status", "INTERRUPTED").put("notice", "Không xác minh được kết thúc; không tự gọi lại AI.");
         } finally {
-            run.put("finishedAt", Instant.now().toString());
-            try { checkpoint(run); } finally {
-                try { lock.close(); } catch (java.io.IOException ignored) { }
-                try { channel.close(); } catch (java.io.IOException ignored) { }
-                active = null;
+            // Keep the terminal status and the next run's admission in sync.
+            synchronized (this) {
+                run.put("finishedAt", Instant.now().toString());
+                try { checkpoint(run); } finally {
+                    try { lock.close(); } catch (java.io.IOException ignored) { }
+                    try { channel.close(); } catch (java.io.IOException ignored) { }
+                    active = null;
+                }
             }
         }
     }
