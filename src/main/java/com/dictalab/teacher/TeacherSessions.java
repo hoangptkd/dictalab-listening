@@ -397,10 +397,17 @@ State resolve(long user, String sessionId, String checkId, UUID request, String 
         JsonNode response = null;
         var turns = promptTurns(id, 24);
         if (turns.stream().anyMatch(t -> "LEARNER".equals(t.get("role")))) {
-            var submitted = db.queryForList("""
-                    SELECT id,source_turn,status,answer,private_payload FROM teacher_checks WHERE session_id=?
+            var submitted = db.query("""
+                    SELECT id,source_turn,status,private_payload,feedback FROM teacher_checks WHERE session_id=?
                     AND status IN ('CORRECT','PARTIAL','INCORRECT') ORDER BY id LIMIT 12
-                    """, id);
+                    """, (rs, row) -> {
+                var check = node(rs.getString("private_payload"));
+                var feedback = rs.getString("feedback");
+                return Map.of("checkId", rs.getString("id"), "sourceTurnId", rs.getString("source_turn"),
+                        "outcome", rs.getString("status"), "question", check.path("question").asText(),
+                        "sourceQuote", check.path("sourceQuote").asText(),
+                        "explanationVi", feedback == null ? "" : node(feedback).path("explanationVi").asText());
+            }, id);
             try {
                 response = ai.summarize(user, Map.of("mode", session.get("mode"), "topic", session.get("topic"),
                         "turns", turns, "submittedChecks", submitted));

@@ -2,6 +2,8 @@
 
 AI Teacher và Free Conversation dùng chung một phiên thoại theo lượt tại /ai-teacher. Hồ sơ và transcript đã đóng nằm trong Core. Gemini đã cấu hình trong DictaLab nhận dạng giọng nói và tạo phản hồi có cấu trúc. Cartesia tạo WAV. Listening Check phát lại buffer của chính lượt Teacher đã nghe. Lượt thường gọi nhận dạng, sinh lời đáp và tổng hợp giọng mỗi bước một lần. Replay, MCQ và Skip xử lý tại trình duyệt hoặc Core. Short Answer có một lần gọi chấm ý. Tổng kết và quan sát hồ sơ dùng chung một lần gọi khi phiên có bằng chứng.
 
+Tổng kết và Learning Profile dùng kết quả chấm ý của Listening Check làm bằng chứng nghe hiểu. Câu trả lời viết bằng tiếng Việt và yêu cầu giải thích bằng tiếng Việt đều hợp lệ. Chỉ góp ý về kỹ năng khi có bằng chứng ngoài việc chọn ngôn ngữ.
+
 ## Cấu hình thử nghiệm
 
 Mặc định tính năng tắt. Áp dụng Flyway V57/V58 qua quy trình owner tại môi trường cần thử, sau khi kiểm tra đúng checkout và schema. Core vẫn dùng cờ tắt hạn mức ứng dụng theo chính sách repo. AI emergency stop, xác thực, CSRF, cooldown provider và kiểm tra quyền dữ liệu vẫn có hiệu lực.

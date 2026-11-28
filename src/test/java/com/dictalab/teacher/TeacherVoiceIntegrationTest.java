@@ -171,7 +171,11 @@ class TeacherVoiceIntegrationTest {
                     .andExpect(jsonPath("$.summary.listening.incorrect").value(0));
         });
         verify(ai, times(1)).grade(anyLong(), any(), anyString());
-        verify(ai, times(1)).summarize(eq(owner.getId()), anyMap());
+        verify(ai).summarize(eq(owner.getId()), argThat(context ->
+                java.util.List.of(Map.of("checkId", check, "sourceTurnId", as(outgoing, "turnId"),
+                        "outcome", "PARTIAL", "question", active.path("check").path("question").asText(),
+                        "sourceQuote", SOURCE, "explanationVi", "Đúng địa điểm, còn thiếu giờ hẹn."))
+                        .equals(context.get("submittedChecks"))));
     }
 
     @Test void freeSuppressesChecksAndReaperNeverRestoresAClosedSession() throws Exception {
