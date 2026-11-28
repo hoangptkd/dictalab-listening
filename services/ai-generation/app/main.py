@@ -64,6 +64,8 @@ from .job_api import router as job_router
 app.include_router(job_router)
 from .text_gateway import router as text_router
 app.include_router(text_router)
+from .teacher_speech import router as teacher_speech_router
+app.include_router(teacher_speech_router)
 from .provider_admin import router as provider_admin_router
 app.include_router(provider_admin_router)
 from .scenario_evaluation import router as scenario_evaluation_router

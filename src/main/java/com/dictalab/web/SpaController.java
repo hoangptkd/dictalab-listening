@@ -54,6 +54,9 @@ public class SpaController {
     @GetMapping({"/conversation", "/conversation/{sessionId}"})
     public String conversation() { return INDEX; }
 
+    @GetMapping({"/ai-teacher", "/ai-teacher/history", "/ai-teacher/history/{id}", "/ai-teacher/progress"})
+    public String aiTeacher() { return INDEX; }
+
     @GetMapping("/scenario")
     public String scenario() { return "redirect:/conversation"; }
 

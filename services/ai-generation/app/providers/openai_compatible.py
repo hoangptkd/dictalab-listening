@@ -22,6 +22,7 @@ logger = logging.getLogger("dictalab.ai_generation.providers.openai_compatible")
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _DEADLINE_BUFFER = 1.0
+_MAX_AUDIO_RESPONSE_BYTES = 32_000
 
 
 class OpenAiCompatibleProvider(ModelProvider):
@@ -42,6 +43,7 @@ class OpenAiCompatibleProvider(ModelProvider):
         use_json_schema: bool = False,
         extra_body: dict[str, Any] | None = None,
         cache_stable_prefix: bool = False,
+        private_audio: bool = False,
     ) -> None:
         base = base_url.rstrip("/")
         if chat_completions_path:
@@ -64,6 +66,7 @@ class OpenAiCompatibleProvider(ModelProvider):
         if type(cache_stable_prefix) is not bool or cache_stable_prefix and provider_name != "deepseek":
             raise ValueError("cache prefix layout requires DeepSeek")
         self._cache_stable_prefix = cache_stable_prefix
+        self._private_audio = private_audio
 
     @property
     def name(self) -> str:
@@ -71,7 +74,7 @@ class OpenAiCompatibleProvider(ModelProvider):
 
     async def complete(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         schema: dict[str, Any],
         deadline: float,
         purpose: str,
@@ -110,12 +113,12 @@ class OpenAiCompatibleProvider(ModelProvider):
             **self._extra_headers,
         }
         from ..cache_observation import request_details, usage_details
-        self.last_request = request_details(body)
+        if not self._private_audio:
+            self.last_request = request_details(body)
         try:
             timeout = httpx.Timeout(max(remaining - 0.5, 1.0))
-            response = await self._client.post(
-                self._url, json=body, headers=headers, timeout=timeout
-            )
+            response = (await self._bounded_audio_response(body, headers, timeout) if self._private_audio else
+                        await self._client.post(self._url, json=body, headers=headers, timeout=timeout))
             if response.status_code == 429 or response.status_code >= 500:
                 server_failure = False
                 if self._provider_name == "gemini" and response.status_code in (500, 503):
@@ -140,6 +143,15 @@ class OpenAiCompatibleProvider(ModelProvider):
                 raise error
             response.raise_for_status()
             data = response.json()
+            if self._private_audio:
+                choices = data.get("choices") if isinstance(data, dict) else None
+                choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
+                message = choice.get("message") if isinstance(choice, dict) else None
+                if (not isinstance(message, dict) or not isinstance(message.get("content"), str)
+                        or choice.get("finish_reason") != "stop"):
+                    raise ProviderError("Gemini audio response is incomplete")
+                self.last_usage = usage_details(data)
+                return _parse_content(message["content"], purpose, self._provider_name)
             self.last_usage = usage_details(data)
             choice = (data.get("choices") or [{}])[0]
             from ..observability import record_response
@@ -167,6 +179,21 @@ class OpenAiCompatibleProvider(ModelProvider):
             raise TimeoutError(f"{self._provider_name}:{purpose}:timeout") from exc
         except (httpx.HTTPStatusError, json.JSONDecodeError) as exc:
             raise ProviderError(f"{self._provider_name}:{purpose}:http_or_parse_error") from exc
+
+    async def _bounded_audio_response(self, body, headers, timeout):
+        headers["Accept-Encoding"] = "identity"
+        async with self._client.stream("POST", self._url, json=body, headers=headers, timeout=timeout) as response:
+            content = bytearray()
+            if response.is_success:
+                if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise ProviderError("Gemini audio response is not JSON")
+                async for chunk in response.aiter_bytes():
+                    if len(content) + len(chunk) > _MAX_AUDIO_RESPONSE_BYTES:
+                        raise ProviderError("Gemini audio response exceeds limit")
+                    content.extend(chunk)
+            retry = response.headers.get("Retry-After")
+            return httpx.Response(response.status_code, content=bytes(content), headers={"Retry-After": retry} if retry else {},
+                                  request=response.request)
 
 
 def _parse_content(raw: str, purpose: str, provider_name: str = "openai_compatible") -> dict[str, Any]:

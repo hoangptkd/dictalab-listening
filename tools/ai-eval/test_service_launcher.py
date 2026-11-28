@@ -224,6 +224,16 @@ def test_speech_provider_settings_belong_to_ai_runtime_and_are_not_inherited(tmp
     launcher.validate_config('core', {'DICTALAB_TTS_PROVIDER': 'openai_compatible', 'DICTALAB_TTS_ENABLED': 'true'})
 
 
+def test_teacher_speech_is_enabled_only_in_api_process(tmp_path):
+    path = tmp_path / 'ai.env'
+    path.write_text('AI_PROVIDER_CONFIG_SOURCE=database\nDICTALAB_AI_REGISTRY_OWNERSHIP=private\n'
+                    'DICTALAB_AI_TEACHER_SPEECH_ENABLED=true\n',
+                    encoding='utf-8')
+    assert launcher.child_environment('ai', path, {})['DICTALAB_AI_TEACHER_SPEECH_ENABLED'] == 'true'
+    worker = launcher.child_environment('worker', path, {})
+    assert 'DICTALAB_AI_TEACHER_SPEECH_ENABLED' not in worker
+
+
 @pytest.mark.parametrize('component', ['ai', 'worker', 'progress'])
 def test_explicit_iam_profile_settings_do_not_import_ambient_credentials(tmp_path, component):
     path = tmp_path / 'service.env'

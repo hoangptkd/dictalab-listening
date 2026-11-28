@@ -4,9 +4,11 @@ from pydantic import BaseModel, ConfigDict, Field, AliasChoices, model_validator
 from pydantic.alias_generators import to_camel
 import re
 from urllib.parse import urlsplit
-from .tts import ScenarioTtsRecipe
+from .tts import CARTESIA_TTS_URL, ScenarioTtsRecipe
 
 CLOUD_PROVIDERS = ("gemini", "deepseek", "openai_compatible")
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_COMPLETIONS_URL = GEMINI_BASE_URL + "/chat/completions"
 
 
 class GeminiSource(BaseModel):
@@ -16,7 +18,7 @@ class GeminiSource(BaseModel):
     project_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
     api_key: str = Field(repr=False, min_length=1, max_length=512)
     model: str = "gemini-3.5-flash-lite"
-    url: str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    url: str = GEMINI_COMPLETIONS_URL
     rpm_limit: int = Field(default=15, gt=0)
     tpm_limit: int = Field(default=0, ge=0)
     rpd_limit: int = Field(default=0, ge=0)
@@ -74,7 +76,7 @@ class Settings(BaseSettings):
         validation_alias="DICTALAB_OPERATIONAL_LIMITS_ENABLED")
     primary_provider: str = "auto"
     conversation_enabled: bool = True
-    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    gemini_base_url: str = GEMINI_BASE_URL
     gemini_api_key: str = Field(default="", repr=False)
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_models: list[str] = Field(default_factory=list)
@@ -104,7 +106,7 @@ class Settings(BaseSettings):
     jobs_database: str = "data/ai-jobs.sqlite3"
     rabbitmq_url: str = "amqp://guest:guest@127.0.0.1:5672/%2F"
     job_retention_seconds: int = 900
-    cartesia_url: str = "https://api.cartesia.ai/tts/bytes"
+    cartesia_url: str = CARTESIA_TTS_URL
     cartesia_api_key: str = Field(default="", repr=False)
     cartesia_model: str = "sonic-3.6"
     cartesia_voice: str = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"
@@ -126,6 +128,7 @@ class Settings(BaseSettings):
     evaluation_enabled: bool = False
     evaluation_directory: str = "data/scenario-evaluation"
     text_gateway_enabled: bool = False
+    teacher_speech_enabled: bool = False
     model_serving_url: str = "http://127.0.0.1:8093"
     model_serving_token: str = Field(default="", repr=False)
     # Conservative admission reservations, not provider invoices. Zero disables cloud demo.
@@ -227,6 +230,12 @@ class Settings(BaseSettings):
         if self.text_gateway_enabled and (not 32 <= len(self.service_token) <= 256
                 or not all(33 <= ord(c) <= 126 for c in self.service_token)):
             raise ValueError("text gateway requires a strong service token")
+        if self.teacher_speech_enabled:
+            if (not re.fullmatch(r"[!-~]{32,256}", self.service_token) or not self.tts_enabled
+                    or not all((self.cartesia_api_key, self.cartesia_model, self.cartesia_voice))
+                    or self.cartesia_url != CARTESIA_TTS_URL):
+                raise ValueError("Teacher speech requires a strong service token and configured Cartesia TTS")
+            self.teacher_gemini()
         for value, active in ((self.gemini_base_url, self.selected_provider == "gemini"),
                 (self.ollama_url, self.selected_provider == "ollama"),
                 (self.cartesia_url, bool(self.cartesia_api_key))):
@@ -296,6 +305,18 @@ class Settings(BaseSettings):
         if self.primary_provider != "auto":
             return self.primary_provider
         return "gemini" if self.production_mode else "ollama"
+
+    def teacher_gemini(self):
+        selected = self.model_copy(update={"primary_provider": "gemini", "num_predict": 2200})
+        if selected.gemini_quota_enabled:
+            sources = [s for s in selected.sources_for("gemini") if s.model == selected.active_cloud_model]
+            configured = bool(sources) and all(s.url.rstrip("/") == GEMINI_COMPLETIONS_URL for s in sources)
+        else:
+            configured = bool(selected.gemini_api_key) and selected.gemini_base_url.rstrip("/") in (
+                GEMINI_BASE_URL, GEMINI_COMPLETIONS_URL)
+        if not configured:
+            raise ValueError("Teacher transcription requires configured official Gemini access")
+        return selected
 
     @property
     def active_cloud_base_url(self) -> str:

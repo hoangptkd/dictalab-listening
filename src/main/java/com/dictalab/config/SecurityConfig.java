@@ -165,6 +165,7 @@ public class SecurityConfig {
                                 "/listening", "/listening/*",
                                 "/conversation", "/conversation/*",
                                 "/scenario", "/scenario/*",
+                                "/ai-teacher", "/ai-teacher/history", "/ai-teacher/history/*", "/ai-teacher/progress",
                                 "/vocabulary", "/vocabulary/*",
                                 "/practice/*",
                                 "/history", "/history/*",

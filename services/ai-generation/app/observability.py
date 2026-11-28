@@ -23,6 +23,7 @@ _root = ContextVar("ai_trace_root", default=None)
 _generation = ContextVar("ai_trace_generation", default=None)
 _evaluation = ContextVar("ai_trace_evaluation", default={})
 _suspended = ContextVar("ai_tracing_suspended", default=False)
+_metadata_only = ContextVar("ai_tracing_metadata_only", default=False)
 
 
 def client():
@@ -57,7 +58,7 @@ def _safe(observation, method, **values):
 
 
 def content(value):
-    if os.getenv("DICTALAB_AI_TRACE_CONTENT", "false").lower() != "true":
+    if _metadata_only.get() or os.getenv("DICTALAB_AI_TRACE_CONTENT", "false").lower() != "true":
         return {"capture": "disabled"}
     try:
         if hasattr(value, "model_dump"):
@@ -125,6 +126,15 @@ def suspend_tracing():
         yield
     finally:
         _suspended.reset(token)
+
+
+@contextmanager
+def metadata_only_tracing():
+    token = _metadata_only.set(True)
+    try:
+        yield
+    finally:
+        _metadata_only.reset(token)
 
 
 @contextmanager
@@ -252,11 +262,13 @@ def trace_generation(function):
         if client() is None:
             return await function(self, messages, schema, deadline, purpose, **options)
         settings = self._settings
-        prompt = {"system": [m["content"] for m in messages if m.get("role") == "system"], "schema": schema}
-        prompt_hash = hashlib.sha256(json.dumps(prompt, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        prompt_hash = None
+        if not _metadata_only.get():
+            prompt = {"system": [m["content"] for m in messages if m.get("role") == "system"], "schema": schema}
+            prompt_hash = hashlib.sha256(json.dumps(prompt, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         with observation(purpose, as_type="generation", input={"messages": messages, "schema": schema},
-                         metadata={"stagePromptHash": prompt_hash, "provider": settings.selected_provider,
-                                   **identity(settings),
+                         metadata={"provider": settings.selected_provider, **identity(settings),
+                                   **({"stagePromptHash": prompt_hash} if prompt_hash else {}),
                                    **({"fewShotSelection": self.scenario_example_selection} if hasattr(self, "scenario_example_selection") else {})}, version=prompt_hash) as span:
             _safe(span, "update", model=self.last_model, model_parameters={
                 "temperature": options.get("temperature") if options.get("temperature") is not None else settings.temperature,
@@ -281,8 +293,11 @@ def record_response(raw, *, model, input_tokens=None, output_tokens=None, cached
     if type(cached_tokens) is int and 0 <= cached_tokens <= usage.get("input", -1):
         usage["input_cached_tokens"] = cached_tokens
         usage["input"] -= cached_tokens
-    _safe(_generation.get(), "update", output=content(raw), model=model, usage_details=usage or None,
-          metadata={"finishReason": finish_reason, "providerReasoning": content(reasoning)})
+    if _metadata_only.get():
+        _safe(_generation.get(), "update", usage_details=usage or None)
+    else:
+        _safe(_generation.get(), "update", output=content(raw), model=model, usage_details=usage or None,
+              metadata={"finishReason": finish_reason, "providerReasoning": content(reasoning)})
 
 
 def trace_gate(function):

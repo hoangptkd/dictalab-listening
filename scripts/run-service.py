@@ -74,7 +74,14 @@ def child_environment(component, path, inherited=None):
     config = validate_config(component, dict(dotenv_values(path, interpolate=False)))
     inherited = os.environ if inherited is None else inherited
     result = {key: value for key, value in inherited.items() if key.upper() in SYSTEM_ENV}
+    if component == 'worker':
+        config = worker_speech_config(config)
     return result | config | {'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}
+
+
+def worker_speech_config(config):
+    return {key: value for key, value in config.items()
+            if key.upper() != 'DICTALAB_AI_TEACHER_SPEECH_ENABLED'}
 
 
 def command(component):
@@ -311,7 +318,7 @@ def local_plan():
     plan = {}
     for name, env in (('ai', ai), ('worker', ai), ('core', core)):
         if name == 'worker':
-            env = {k: v for k, v in env.items() if k not in ('AI_PROVIDER_ADMIN_TOKEN', 'AI_PROVIDER_ADMIN_DATABASE_URL')}
+            env = {k: v for k, v in worker_speech_config(env).items() if k not in ('AI_PROVIDER_ADMIN_TOKEN', 'AI_PROVIDER_ADMIN_DATABASE_URL')}
         argv, cwd = (['java', '-Xmx512m', '-jar', str(LOCAL_DIRECTORY / 'app.jar')], ROOT) if name == 'core' else command(name)
         if name == 'ai':
             argv[-1] = '8094'

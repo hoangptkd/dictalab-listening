@@ -23,6 +23,7 @@ class GeminiProvider(OpenAiCompatibleProvider):
         temperature: float = 0.3,
         client: httpx.AsyncClient,
         max_tokens: int = 2200,
+        private_audio: bool = False,
     ) -> None:
         super().__init__(
             base_url=base_url,
@@ -34,4 +35,5 @@ class GeminiProvider(OpenAiCompatibleProvider):
             provider_name="gemini",
             chat_completions_path="/chat/completions",
             use_json_schema=True,
+            private_audio=private_audio,
         )

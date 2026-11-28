@@ -1,5 +1,6 @@
 """Internal text execution boundary; provider credentials never leave this service."""
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime
 import json
 import time
@@ -13,6 +14,7 @@ from .coach import StrictModel
 from .config import CLOUD_PROVIDERS
 from .jobs import JobStore
 from .model_gateway import ModelGateway
+from .observability import metadata_only_tracing
 
 router = APIRouter()
 
@@ -52,7 +54,7 @@ def select_model(settings, requested):
 
 @router.post("/v1/text/completions")
 async def complete(payload: TextRequest, x_service_token: str | None = Header(default=None),
-                   x_ai_observe: str | None = Header(default=None)):
+                   x_ai_observe: str | None = Header(default=None), x_ai_privacy: str | None = Header(default=None)):
     from .main import settings, _authorized, semaphore
     if not settings.service_token or not _authorized(x_service_token):
         raise HTTPException(401, "invalid service token")
@@ -87,11 +89,12 @@ async def complete(payload: TextRequest, x_service_token: str | None = Header(de
                 gateway = ModelGateway(selected, client)
                 if x_ai_observe == "usage":
                     gateway.observed_attempts = []
-                result, provider = await gateway.complete([
-                    {"role": "system", "content": payload.instruction},
-                    {"role": "user", "content": payload.input}], {"type": "object"},
-                    time.monotonic() + max(0, payload.deadline.timestamp() - time.time()), "core_text",
-                    temperature=0, json_object=True, allow_model_fallback=True)
+                with metadata_only_tracing() if x_ai_privacy == "metadata-only" else nullcontext():
+                    result, provider = await gateway.complete([
+                        {"role": "system", "content": payload.instruction},
+                        {"role": "user", "content": payload.input}], {"type": "object"},
+                        time.monotonic() + max(0, payload.deadline.timestamp() - time.time()), "core_text",
+                        temperature=0, json_object=True, allow_model_fallback=True)
             expected_model = payload.model.removeprefix("models/") if provider in CLOUD_PROVIDERS else payload.model
             if (not isinstance(result, dict) or len(json.dumps(result, ensure_ascii=False)) > 12000
                     or provider != payload.provider or (gateway.last_model != expected_model and

@@ -39,6 +39,12 @@
             if (s0 === "listening")            return { route: "listening", params: { sessionId: s1 || null, page, level: q.get("level") || "", view: q.get("view") || "", edit: q.get("edit") || "" }, query: q };
             if (s0 === "conversation")         return { route: "conversation", params: { sessionId: s1 || null }, query: q };
             if (s0 === "scenario")             return { route: "conversation", params: { sessionId: s1 || null }, query: q };
+            if (s0 === "ai-teacher") {
+                const view = s1 === "history" && s2 ? "detail" : s1 || "voice";
+                const filters = Object.fromEntries(["from", "to", "topic", "skill", "q", "cursor"]
+                    .map(key => [key, q.get(key)]).filter(([, value]) => value));
+                return {route: "teacher", params: {view, sessionId: s2, filters}, query: q};
+            }
             if (s0 === "vocabulary")           return { route: "vocabulary", params: { sessionId: s1 || null }, query: q };
             if (s0 === "dashboard")            return { route: "dashboard", params: {}, query: q };
             if (s0 === "practice" && s1)       return { route: "practice", params: { sessionId: s1 }, query: q };
@@ -70,6 +76,13 @@
                 case "catalog": return `/catalog?level=${encodeURIComponent(params.level || "A1")}&page=${encodeURIComponent(params.page || 1)}${params.sort ? `&sort=${encodeURIComponent(params.sort)}` : ""}${params.lesson ? `&lesson=${encodeURIComponent(params.lesson)}` : ""}${params.start === "1" ? "&start=1" : ""}`;
                 case "conversation": return params.sessionId ? `/conversation/${encodeURIComponent(params.sessionId)}` : "/conversation";
                 case "scenario": return params.sessionId ? `/conversation/${encodeURIComponent(params.sessionId)}` : "/conversation";
+                case "teacher": {
+                    if (params.view === "progress") return "/ai-teacher/progress";
+                    if (!["history", "detail"].includes(params.view)) return "/ai-teacher";
+                    const filters = new URLSearchParams(params.filters || {});
+                    const detail = params.view === "detail" ? `/${encodeURIComponent(params.sessionId)}` : "";
+                    return `/ai-teacher/history${detail}${filters.size ? `?${filters}` : ""}`;
+                }
                 case "listening": {
                     if (params.sessionId) {
                         const query = params.view ? `?view=${encodeURIComponent(params.view)}` : "";
@@ -752,6 +765,7 @@
         document.body.classList.toggle("is-guest", !state.currentUser);
         document.querySelector("#guest-login").hidden = Boolean(state.currentUser);
         elements.logoutButton.hidden = !state.currentUser;
+        window.DictaLabTeacher?.refreshNavigation(Boolean(state.currentUser));
         renderLessonSkeletons();
         state.levels = await api("/api/v1/catalog/levels");
         renderLevelTabs();
@@ -786,6 +800,12 @@
             return;
         }
         switch (route) {
+            case "teacher": {
+                if (pushHistory) router.push(route, params);
+                _showView(route);
+                await window.DictaLabTeacher?.show(params);
+                return;
+            }
             case "vocabulary": {
                 if (pushHistory) router.push("vocabulary", params);
                 _showView("vocabulary");
@@ -1100,7 +1120,7 @@
         // Map route key → view id
         const viewId = {
             catalog: "catalog", practice: "practice", result: "result",
-            history: "history", dashboard: "dashboard", listening: "listening", conversation: "conversation", vocabulary: "vocabulary",
+            history: "history", dashboard: "dashboard", listening: "listening", conversation: "conversation", vocabulary: "vocabulary", teacher: "teacher",
             room: "room", admin: "admin", account: "account", support: "support",
             "admin-users": "admin-users", "admin-support": "admin-support", "admin-listening": "admin-listening", "admin-gemini": "admin-gemini", login: null, register: null
         }[route] || "catalog";
@@ -1117,6 +1137,7 @@
         if (["result", "dashboard"].includes(document.body.dataset.route) && viewId !== document.body.dataset.route) window.DictaLabCoach?.leave();
         if (document.body.dataset.route === "conversation" && viewId !== "conversation") window.DictaLabConversation?.leave();
         if (document.body.dataset.route === "vocabulary" && viewId !== "vocabulary") window.DictaLabVocabulary?.leave();
+        if (document.body.dataset.route === "teacher" && viewId !== "teacher") window.DictaLabTeacher?.leave();
         if (isAdminArea) {
             stopRecordedAudio();
             const title = {admin: "Bài nghe", "admin-users": "Người dùng", "admin-support": "Yêu cầu hỗ trợ", "admin-listening": "Nghe hiểu", "admin-gemini": "Nguồn Gemini"}[viewId];
@@ -1137,9 +1158,9 @@
         if (viewId === "practice") roomPrepareStudyAudio();
         const navigationView = viewId === "result" && state.historyViewingSession ? "history" : viewId;
         elements.mobileNavMenu?.hidePopover?.();
-        elements.mobileNavMore?.classList.toggle("is-active", ["history", "room", "support", "account"].includes(navigationView));
+        elements.mobileNavMore?.classList.toggle("is-active", ["history", "room", "support", "account", "teacher"].includes(navigationView));
         elements.mobileNavMore?.setAttribute("aria-label", {
-            history: "Thêm, đang xem Lịch sử", room: "Thêm, đang xem Luyện cùng bạn", support: "Thêm, đang xem Hỗ trợ", account: "Thêm, đang xem Tài khoản"
+            history: "Thêm, đang xem Lịch sử", room: "Thêm, đang xem Luyện cùng bạn", support: "Thêm, đang xem Hỗ trợ", account: "Thêm, đang xem Tài khoản", teacher: "Thêm, đang xem AI Teacher"
         }[navigationView] || "Thêm");
         updateNavigation(viewId);
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1175,6 +1196,8 @@
         window.DictaLabConversation?.clearDrafts();
         window.DictaLabScenario?.leave();
         window.DictaLabVocabulary?.leave();
+        window.DictaLabTeacher?.leave();
+        window.DictaLabTeacher?.refreshNavigation(false);
         stopRecordedAudio();
         document.body.dataset.route = "login";
         stopTimer();
@@ -1201,7 +1224,7 @@
                 const destination = target?.origin === location.origin ? router.parse(target.pathname, target.search).route : null;
                 const label = destination?.startsWith("admin") ? "trang quản trị" : ({
                     catalog: "thư viện bài luyện", practice: "bài chép chính tả", listening: "nghe hiểu",
-                    conversation: "hội thoại", scenario: "tình huống AI", history: "lịch sử luyện", result: "kết quả buổi luyện",
+                    conversation: "hội thoại", scenario: "tình huống AI", history: "lịch sử luyện", result: "kết quả buổi luyện", teacher: "AI Teacher",
                     dashboard: "tiến bộ", room: "phòng luyện cùng bạn", "room-id": "phòng luyện cùng bạn",
                     "room-join": "lời mời luyện cùng bạn", account: "tài khoản", support: "hỗ trợ"
                 })[destination];
@@ -1319,6 +1342,7 @@
                 }
             }
             resetPracticeInput();
+            window.DictaLabTeacher?.leave();
             await api("/api/auth/logout", {method: "POST", redirectOnUnauthorized: false});
         } catch (error) {
             if (error.status !== 401) {
@@ -1343,6 +1367,7 @@
             catalog:   { route: "catalog",   params: { level: params.level || state.selectedLevel } },
             listening: { route: "listening", params: { sessionId: params.sessionId || null, level: params.level || "", page: params.page || 1, view: params.view || "", edit: params.edit || "" } },
             conversation: { route: "conversation", params: { sessionId: params.sessionId || null } },
+            teacher: {route: "teacher", params},
             vocabulary: { route: "vocabulary", params: { sessionId: params.sessionId || null } },
             history:   { route: "history",   params: { level: params.level || state.historyFilter || "all", page: params.page || 1 } },
             dashboard: { route: "dashboard", params: {} },
@@ -4202,12 +4227,15 @@
             request.signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
         } else if (options.signal) request.signal = options.signal;
         if (options.cache) request.cache = options.cache;
+        if (options.keepalive) request.keepalive = true;
         if (options.headers) Object.assign(request.headers, options.headers);
         if (isAdminArea && !["GET","HEAD","OPTIONS"].includes(request.method) && /^\/api\/admin\/lessons\/\d+(?:\/|$)/.test(path) && state.adminSelectedLesson?.updatedAt) {
             request.headers["X-Edit-Version"] = state.adminSelectedLesson.updatedAt;
         }
         if (options.formData !== undefined) {
             request.body = options.formData;
+        } else if (options.rawBody !== undefined) {
+            request.body = options.rawBody;
         } else if (options.body !== undefined) {
             request.headers["Content-Type"] = "application/json";
             request.body = JSON.stringify(options.body);
@@ -4239,6 +4267,7 @@
             }
             throw error;
         }
+        if (options.arrayBuffer) return response.arrayBuffer();
         return payload;
     }
 

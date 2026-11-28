@@ -171,6 +171,8 @@ dictalab:
     service-token: ${PROGRESS_SERVICE_TOKEN:}
     timeout-ms: ${DICTALAB_PROGRESS_TIMEOUT_MS:2000}
     dispatch-delay-ms: 5000
+  teacher:
+    enabled: ${DICTALAB_TEACHER_ENABLED:false}
   operational-limits-enabled: ${DICTALAB_OPERATIONAL_LIMITS_ENABLED:false}
   billing:
     enabled: ${DICTALAB_BILLING_ENABLED:false}

@@ -11,6 +11,7 @@ from .coach import StrictModel
 from .redaction import redact_string
 
 MAX_AUDIO_BYTES = 3_000_000
+CARTESIA_TTS_URL = "https://api.cartesia.ai/tts/bytes"
 PROMPT_VERSION = "TTS_WAV_V1"
 # Preserve provenance and queued-job fingerprints for recipes created before provider selection.
 LEGACY_SCENARIO_PROMPT_HASH = "be3eaa2824a9727a70bf4975c1b1caffe31176bc2fad82092cd32de4d4c0837d"
@@ -120,8 +121,8 @@ class CartesiaProvider:
                 "voice": settings.cartesia_voice, "version": settings.cartesia_version}
 
     @staticmethod
-    def request(text, model, voice, version):
-        return ({"model_id": model, "transcript": text, "language": "en", "voice": {"mode": "id", "id": voice},
+    def request(text, model, voice, version, language="en"):
+        return ({"model_id": model, "transcript": text, "language": language, "voice": {"mode": "id", "id": voice},
                  "output_format": {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 24000}},
                 {"Cartesia-Version": version})
 
@@ -133,7 +134,7 @@ class OpenAiCompatibleProvider:
                 "voice": settings.openai_tts_voice, "version": ""}
 
     @staticmethod
-    def request(text, model, voice, version):
+    def request(text, model, voice, version, language="en"):
         return {"model": model, "input": text, "voice": voice, "response_format": "wav"}, {}
 
 
@@ -150,10 +151,16 @@ async def synthesize(payload, settings, client, deadline):
         raise ValueError("scenario TTS recipe is not approved")
     adapter = PROVIDERS[provider_for(payload, settings)]
     config = adapter.configuration(settings)
-    model, voice = (recipe.model, payload.voiceId) if recipe else (config["model"], config["voice"])
-    if not settings.tts_enabled or not config["key"] or not model or not voice:
+    if recipe is not None:
+        config.update(model=recipe.model, voice=payload.voiceId, version=recipe.apiVersion)
+    if not settings.tts_enabled or not all(config[field] for field in ("key", "model", "voice")):
         raise ValueError("TTS is not configured")
-    body, headers = adapter.request(payload.text, model, voice, recipe.apiVersion if recipe else config["version"])
+    audio = await synthesize_wav(payload.text, adapter, config, client, deadline)
+    return {"contentType": "audio/wav", "size": len(audio), "audioBase64": base64.b64encode(audio).decode()}
+
+
+async def synthesize_wav(text, adapter, config, client, deadline, *, language="en") -> bytes:
+    body, headers = adapter.request(text, config["model"], config["voice"], config["version"], language)
     timeout = min(45, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError("TTS deadline exhausted")
@@ -164,8 +171,7 @@ async def synthesize(payload, settings, client, deadline):
             raise ValueError("invalid audio content type")
         audio = bytearray()
         async for chunk in response.aiter_bytes():
-            audio.extend(chunk)
-            if len(audio) > MAX_AUDIO_BYTES:
+            if len(audio) + len(chunk) > MAX_AUDIO_BYTES:
                 raise ValueError("audio exceeds limit")
-    audio = finalize_wav(bytes(audio))
-    return {"contentType": "audio/wav", "size": len(audio), "audioBase64": base64.b64encode(audio).decode()}
+            audio.extend(chunk)
+    return finalize_wav(bytes(audio))

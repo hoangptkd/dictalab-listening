@@ -1,0 +1,217 @@
+"""Exercise the private Voice Teacher HTTP contract without provider credentials."""
+
+import base64
+import io
+import json
+import wave
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main, teacher_speech
+from app.config import GEMINI_COMPLETIONS_URL, GeminiSource, Settings
+from app.gemini_pool import quota_store
+
+TOKEN = "teacher-test-token-at-least-32-characters"
+HEADERS = {"X-Service-Token": TOKEN}
+WAV_HEADERS = {**HEADERS, "Content-Type": "audio/wav"}
+STT = "/v1/teacher/speech-to-text"
+TTS = "/v1/teacher/text-to-speech"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+def wav_bytes(rate=16000, frames=10, channels=1):
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setparams((channels, 2, rate, 0, "NONE", "NONE"))
+        audio.writeframes(b"\x01\x00" * frames * channels)
+    return output.getvalue()
+
+
+def gemini_source(id, **overrides):
+    return GeminiSource(**{"id": id, "project_id": uuid4().hex, "model": GEMINI_MODEL,
+                          "api_key": "gemini-" + id, "enabled": True, **overrides})
+
+
+def gemini_response(result, finish="stop"):
+    return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}, "finish_reason": finish}]})
+
+
+@pytest.fixture
+def speech_api(monkeypatch, tmp_path):
+    settings = Settings(service_token=TOKEN, teacher_speech_enabled=True, gemini_model=GEMINI_MODEL,
+                        gemini_quota_enabled=True, gemini_quota_backend="memory", gemini_providers=[gemini_source("speech")],
+                        cartesia_api_key="tts-test-key", jobs_database=str(tmp_path / "jobs.sqlite"))
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "semaphore", None)
+    monkeypatch.setattr(teacher_speech, "_cooldown_until", {})
+    real_client = httpx.AsyncClient
+
+    def provider(handler):
+        def connect(**options):
+            assert options == {"follow_redirects": False, "trust_env": False}
+            return real_client(transport=httpx.MockTransport(handler), **options)
+        monkeypatch.setattr(teacher_speech.httpx, "AsyncClient", connect)
+
+    with TestClient(main.app) as client:
+        yield client, provider, settings
+    assert not list(tmp_path.iterdir())
+
+
+def test_speech_auth_and_validation_precede_provider(speech_api):
+    client, provider, settings = speech_api
+    provider(lambda _: pytest.fail("invalid input dispatched"))
+    assert client.post(STT, content=wav_bytes(), headers={"Content-Type": "audio/wav"}).status_code == 401
+    assert client.post(TTS, json={"text": "At nine.", "language": "en"}).status_code == 401
+    settings.teacher_speech_enabled = False
+    assert client.post(STT, headers=HEADERS).status_code == 503
+    settings.teacher_speech_enabled = True
+    assert client.post(STT, content=wav_bytes(), headers=HEADERS).status_code == 415
+    assert client.post(TTS, content=b"{}", headers=HEADERS).status_code == 415
+    audio = wav_bytes()
+    wrong_bit_depth = audio[:34] + b"\x0c\x00" + audio[36:]
+    extra_bytes = audio + b"\x00\x00"
+    extra_bytes = extra_bytes[:4] + (len(extra_bytes) - 8).to_bytes(4, "little") + extra_bytes[8:]
+    for wav in (b"invalid", wav_bytes(rate=24000), wav_bytes(channels=2), wav_bytes(frames=960001),
+                audio[:-1], wrong_bit_depth, extra_bytes):
+        reply = client.post(STT, content=wav, headers=WAV_HEADERS)
+        assert reply.status_code == 400 and reply.headers["Cache-Control"] == "private, no-store"
+    assert client.post(STT, content=b"x" * 2_000_001, headers=WAV_HEADERS).status_code == 413
+    assert client.post(TTS, content=b"x" * 8193,
+                       headers={**HEADERS, "Content-Type": "application/json"}).status_code == 413
+    for text in ({"text": " ", "language": "en"}, {"text": "abc", "language": "de"},
+                 {"text": "abc", "language": "en", "voice": "unsafe"}, {"text": "test@example.com", "language": "en"}):
+        reply = client.post(TTS, json=text, headers=HEADERS)
+        assert reply.status_code == 400 and "test@example.com" not in reply.text
+
+
+def test_stt_destination_contract_and_private_multilingual_response(speech_api, caplog, monkeypatch):
+    client, provider, settings = speech_api
+    audio = wav_bytes(frames=960000)
+    transcript = "Let's go at nine. Chín giờ nhé."
+    store = quota_store(settings, "gemini")
+    monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
+    monkeypatch.setenv("DICTALAB_AI_TRACE_CONTENT", "true")
+    monkeypatch.setattr("app.cache_observation.request_details", lambda _: pytest.fail("private audio was fingerprinted"))
+
+    def respond(request):
+        assert str(request.url) == GEMINI_COMPLETIONS_URL
+        assert request.headers["Authorization"] == "Bearer gemini-speech"
+        assert "X-Service-Token" not in request.headers
+        payload = json.loads(request.content)
+        assert payload["model"] == GEMINI_MODEL and payload["temperature"] == 0
+        assert payload["response_format"]["json_schema"]["schema"]["required"] == ["text"]
+        system, learner = payload["messages"]
+        assert "English and Vietnamese" in system["content"] and "Do not translate" in system["content"]
+        part, = learner["content"]
+        assert part["type"] == "input_audio" and part["input_audio"]["format"] == "wav"
+        assert base64.b64decode(part["input_audio"]["data"]) == audio
+        admitted = store.execute(settings.gemini_providers[0], op="status")
+        assert admitted[0] == 1 and 1920 < admitted[1] < 8000
+        return gemini_response({"text": " " + transcript + " "})
+
+    provider(respond)
+    response = client.post(STT, content=audio, headers=WAV_HEADERS)
+    assert response.status_code == 200 and response.json() == {"text": transcript}
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert transcript not in caplog.text
+    assert settings.selected_provider == "ollama"
+
+
+@pytest.mark.parametrize("language,text", [("en", "At nine."), ("vi", "Chín giờ nhé.")])
+def test_ephemeral_tts_reuses_validated_binary_transport(speech_api, language, text):
+    client, provider, settings = speech_api
+    output = wav_bytes(rate=24000)
+
+    def respond(request):
+        assert str(request.url) == "https://api.cartesia.ai/tts/bytes"
+        assert request.headers["Authorization"] == "Bearer tts-test-key"
+        payload = json.loads(request.content)
+        assert payload["transcript"] == text and payload["language"] == ("vi-VN" if language == "vi" else "en")
+        assert payload["voice"]["id"] == (teacher_speech.TEACHER_VI_VOICE if language == "vi" else settings.cartesia_voice)
+        assert payload["output_format"] == {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 24000}
+        return httpx.Response(200, headers={"Content-Type": "audio/wav"}, content=output)
+
+    provider(respond)
+    response = client.post(TTS, json={"text": text, "language": language}, headers=HEADERS)
+    assert response.status_code == 200 and response.content == output
+    assert response.headers["Content-Type"] == "audio/wav"
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+
+@pytest.mark.parametrize("failure,expected", [("rate", 429), ("timeout", 504), ("redirect", 502),
+    ("unexpected", 502), ("oversized", 502), ("broken-json", 502), ("bad-text", 502), ("truncated", 502)])
+def test_stt_provider_failures_are_bounded_sanitized_and_never_retried(speech_api, failure, expected, caplog):
+    client, provider, _ = speech_api
+    calls = []
+    sentinel = "PRIVATE_TRANSCRIPT_SENTINEL"
+
+    def respond(request):
+        calls.append(request)
+        if failure == "rate":
+            return httpx.Response(429, content=sentinel, headers={"Retry-After": "8"})
+        if failure == "timeout":
+            raise httpx.ReadTimeout(sentinel)
+        if failure == "redirect":
+            return httpx.Response(302, headers={"Location": "https://example.com"})
+        if failure == "unexpected":
+            return httpx.Response(200, content=sentinel)
+        if failure == "oversized":
+            return gemini_response({"text": sentinel * 2000})
+        if failure == "broken-json":
+            return httpx.Response(200, text=sentinel, headers={"Content-Type": "application/json"})
+        if failure == "truncated":
+            return gemini_response({"text": sentinel}, finish="length")
+        return gemini_response({"text": sentinel + "\x00"})
+
+    provider(respond)
+    response = client.post(STT, content=wav_bytes(), headers=WAV_HEADERS)
+    assert response.status_code == expected
+    assert sentinel not in response.text and sentinel not in caplog.text
+    if failure == "rate":
+        assert response.headers["Retry-After"] == "8"
+        blocked = client.post(STT, content=wav_bytes(), headers=WAV_HEADERS)
+        assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) > 0
+    assert len(calls) == 1
+
+
+def test_speech_never_replays_a_quota_rejection_and_cooldown_is_shared(speech_api):
+    client, provider, settings = speech_api
+    settings.gemini_providers.append(gemini_source("second", priority=1))
+    hits = []
+
+    def respond(request):
+        hits.append(request.headers["Authorization"])
+        return httpx.Response(429, headers={"Retry-After": "8"})
+
+    provider(respond)
+    assert client.post(STT, content=wav_bytes(), headers=WAV_HEADERS).status_code == 429
+    assert hits == ["Bearer gemini-speech"]
+    # A later separate request may use another account, but a sent request is never replayed.
+    assert client.post(STT, content=wav_bytes(), headers=WAV_HEADERS).status_code == 429
+    assert hits == ["Bearer gemini-speech", "Bearer gemini-second"]
+    assert client.post(STT, content=wav_bytes(), headers=WAV_HEADERS).status_code == 429
+    assert len(hits) == 2
+
+
+def test_ephemeral_tts_rejects_invalid_provider_wav(speech_api):
+    client, provider, _ = speech_api
+    provider(lambda _: httpx.Response(200, content=wav_bytes(), headers={"Content-Type": "audio/wav"}))
+    response = client.post(TTS, json={"text": "At nine.", "language": "en"}, headers=HEADERS)
+    assert response.status_code == 502
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_voice_requires_explicit_opt_in_and_existing_official_gemini_access():
+    assert not Settings().teacher_speech_enabled
+    with pytest.raises(ValueError, match="Teacher transcription requires"):
+        Settings(service_token=TOKEN, teacher_speech_enabled=True, cartesia_api_key="tts-test-key")
+    with pytest.raises(ValueError, match="Teacher speech requires"):
+        Settings(service_token=TOKEN, teacher_speech_enabled=True, gemini_api_key="gemini-test-key",
+                 cartesia_url="https://example.com/tts/bytes", cartesia_api_key="tts-test-key")
+    with pytest.raises(ValueError, match="Teacher transcription requires"):
+        Settings(service_token=TOKEN, teacher_speech_enabled=True, cartesia_api_key="tts-test-key",
+                 gemini_quota_enabled=True, gemini_quota_backend="memory",
+                 gemini_providers=[gemini_source("unsafe", url="https://example.com/chat/completions")])

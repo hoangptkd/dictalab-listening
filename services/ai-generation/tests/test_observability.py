@@ -102,6 +102,34 @@ def test_failed_parse_keeps_raw_response_and_tokens_but_no_exception_text(tracin
     assert span.attributes["langfuse.observation.level"] == "ERROR"
 
 
+def test_authenticated_text_request_can_force_metadata_only(tracing, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from app import main
+    from test_text_gateway import request, TOKEN
+
+    exporter, _ = tracing
+    monkeypatch.setattr(main, "settings", Settings(primary_provider="ollama", text_gateway_enabled=True,
+                        service_token=TOKEN, jobs_database=str(tmp_path / "jobs.sqlite")))
+    monkeypatch.setattr(main, "semaphore", None)
+    real_client = httpx.AsyncClient
+    private_output = "Private learner reply sentinel"
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=ollama(json.dumps({"answer": private_output}))))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: real_client(transport=transport, **options))
+    with TestClient(main.app) as client:
+        path = "/v1/text/completions"
+        private = client.post(path, json=request(), headers={"X-Service-Token": TOKEN, "X-AI-Privacy": "metadata-only"})
+        assert private.status_code == 200 and private.json()["task"]["answer"] == private_output
+        assert client.post(path, json=request(), headers={"X-Service-Token": TOKEN}).status_code == 200
+        assert client.post(path, json=request(), headers={"X-AI-Privacy": "metadata-only"}).status_code == 401
+
+    generations = {span.context.span_id: span for span in exporter.get_finished_spans() if span.name == "core_text"}
+    private_span, normal_span = generations.values()
+    private_attributes = str(private_span.attributes)
+    assert all(value not in private_attributes for value in ("Private learner text", private_output, "stagePromptHash"))
+    assert json.loads(private_span.attributes["langfuse.observation.usage_details"]) == {"input": 21, "output": 8}
+    assert "Private learner text" in str(normal_span.attributes) and private_output in str(normal_span.attributes)
+
+
 def test_cloud_cached_tokens_are_not_double_counted(tracing):
     exporter, _ = tracing
     settings = Settings(primary_provider="gemini", gemini_api_key="test")

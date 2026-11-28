@@ -61,7 +61,7 @@ class ModelGateway:
     @trace_generation
     async def complete(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         schema: dict[str, Any],
         deadline: float,
         purpose: str,
@@ -72,6 +72,7 @@ class ModelGateway:
         deepseek_cache_prefix: bool = False,
         json_object: bool = False,
         allow_model_fallback: bool = False,
+        audio_tokens: int | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Call the selected provider.
 
@@ -88,6 +89,8 @@ class ModelGateway:
             self._snapshot_loaded = True
             self.last_model = self._settings.active_cloud_model
         provider = self._settings.selected_provider
+        if audio_tokens is not None and (provider != "gemini" or json_object or allow_model_fallback):
+            raise ValueError("private audio requires the configured Gemini model")
         if deepseek_thinking and (provider != "deepseek" or not self._settings.gemini_quota_enabled):
             raise ValueError("thinking opt-in requires the DeepSeek registry provider")
         if (type(deepseek_cache_prefix) is not bool or deepseek_cache_prefix and
@@ -100,14 +103,14 @@ class ModelGateway:
             async with asyncio.timeout(max(0, deadline - time.monotonic())):
                 return await self._complete_cloud(messages, schema, deadline, purpose, temperature,
                     deepseek_thinking, deepseek_reasoning_effort, deepseek_cache_prefix, json_object, started,
-                    allow_model_fallback)
+                    allow_model_fallback, audio_tokens)
         result = await self._local.complete(messages, schema, deadline, purpose, temperature=temperature)
         self._log(self._local.name, purpose, started)
         return result, self._local.name
 
     async def _complete_cloud(self, messages, schema, deadline, purpose, temperature,
                               deepseek_thinking, deepseek_reasoning_effort, deepseek_cache_prefix, json_object, started,
-                              allow_model_fallback):
+                              allow_model_fallback, audio_tokens):
         from .provider_admin import record_attempt, finish_request
         provider = self._settings.selected_provider
         attempted, request_id = set(), uuid4()
@@ -123,10 +126,11 @@ class ModelGateway:
                     raise last_rejection
                 raise QuotaUnavailable(1)
             selected = self._primary_cloud
-            if provider == "gemini" and model != self._settings.active_cloud_model:
+            if provider == "gemini" and (model != self._settings.active_cloud_model or audio_tokens is not None):
                 selected = GeminiProvider(base_url=self._settings.active_cloud_base_url,
                     api_key=self._settings.active_cloud_api_key, model=model,
-                    temperature=self._settings.temperature, client=self._client, max_tokens=self._settings.num_predict)
+                    temperature=self._settings.temperature, client=self._client, max_tokens=self._settings.num_predict,
+                    private_audio=audio_tokens is not None)
             if json_object:
                 selected = OpenAiCompatibleProvider(base_url=self._settings.active_cloud_base_url,
                     api_key=self._settings.active_cloud_api_key, model=model,
@@ -140,8 +144,11 @@ class ModelGateway:
                     raise QuotaUnavailable(1)
                 store = quota_store(self._settings)
                 try:
-                    source = await asyncio.to_thread(store.select, model,
-                        estimate_tokens(messages, self._settings.num_predict, schema), attempted,
+                    # The final private audio message is metered by decoded duration. Its base64
+                    # transport size does not reflect Gemini's input tokens.
+                    tokens = estimate_tokens(messages if audio_tokens is None else messages[:-1],
+                                             self._settings.num_predict, schema) + (audio_tokens or 0)
+                    source = await asyncio.to_thread(store.select, model, tokens, attempted,
                         **({"preferred_project": preferred_project} if preferred_project else {}))
                 except QuotaUnavailable:
                     if last_rejection:
@@ -156,7 +163,8 @@ class ModelGateway:
                     if source.platform != "deepseek":
                         raise ValueError("reasoning effort requires a DeepSeek source")
                     extra["reasoning_effort"] = deepseek_reasoning_effort
-                selected = (GeminiProvider(**common) if source.platform == "gemini" and not json_object else
+                selected = (GeminiProvider(**common, private_audio=audio_tokens is not None)
+                    if source.platform == "gemini" and not json_object else
                     OpenAiCompatibleProvider(**common, provider_name=source.platform, extra_body=extra,
                         chat_completions_path="/chat/completions" if source.platform == "gemini" else None,
                         cache_stable_prefix=deepseek_cache_prefix))
@@ -173,7 +181,7 @@ class ModelGateway:
                 if source:
                     await asyncio.to_thread(store.report, source, outcome,
                         retry_seconds(error.retry_after))
-                if source and provider == "gemini" and error.status == 429:
+                if source and provider == "gemini" and error.status == 429 and audio_tokens is None:
                     remaining = [s for s in self._settings.sources_for(provider)
                         if s.model == source.model and s.id not in attempted]
                     if remaining and deadline - time.monotonic() >= 1:

@@ -1,0 +1,199 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+const {WAV_RATE, MAX_RECORD_MS, makeVad, encodeWav, canCapture, canReplay, playBuffer} =
+    require('../../main/resources/static/js/teacher.js');
+
+const speech = new Float32Array(320).fill(0.055);
+const silence = new Float32Array(320);
+const teacherSource = fs.readFileSync(path.join(__dirname, '../../main/resources/static/js/teacher.js'), 'utf8');
+
+function liveHandlers(names, globals) {
+    const source = names.map(name => {
+        const match = teacherSource.match(new RegExp(`^    (?:async )?function ${name}\\([^]*?^    }`, 'm'));
+        assert.ok(match, name);
+        return match[0];
+    }).join('\n');
+    return vm.runInNewContext(`${source}\n({${names.join(',')}})`, globals);
+}
+
+function feed(vad, frame, count, manual) {
+    let result;
+    for (let i = 0; i < count; i++) result = vad(frame, WAV_RATE, manual);
+    return result;
+}
+
+test('auto waits for speech and does not send during a hesitation', () => {
+    const vad = makeVad();
+    assert.equal(feed(vad, silence, 300).shouldSubmit, false);
+    assert.equal(feed(vad, speech, 4).heard, false);
+    assert.equal(feed(vad, silence, 120).shouldSubmit, false);
+    assert.equal(feed(vad, speech, 15).heard, true);
+    assert.equal(feed(vad, silence, 90).shouldSubmit, false);
+    assert.equal(feed(vad, speech, 15).shouldSubmit, false);
+    assert.equal(feed(vad, silence, 119).shouldSubmit, false);
+    assert.equal(feed(vad, silence, 1).shouldSubmit, true);
+});
+
+test('manual always requires the user to finish even after sustained silence', () => {
+    const vad = makeVad();
+    feed(vad, speech, 17, true);
+    const result = feed(vad, silence, 400, true);
+    assert.equal(result.heard, true);
+    assert.equal(result.shouldSubmit, false);
+});
+
+test('capture requires the learner phase with a visible tab and no current request', () => {
+    for (const phase of ['SPEECH_READY', 'PLAYING', 'PREPARING', 'CHECK', 'GRADING', 'CLOSED']) {
+        assert.equal(canCapture({phase}, true, false), false, phase);
+    }
+    assert.equal(canCapture({phase: 'LEARNER'}, false, false), false);
+    assert.equal(canCapture({phase: 'LEARNER'}, true, true), false);
+    assert.equal(canCapture({phase: 'LEARNER'}, true, false), true);
+});
+
+test('manual finish disables capture before upload and submits exactly once', async () => {
+    const track = {enabled: true};
+    const session = {
+        state: {sessionId: 'session', phase: 'LEARNER'}, phase: 'LEARNER', busy: false, manual: true,
+        capture: {heard: true, frames: [speech]}, request: new AbortController(), context: {sampleRate: WAV_RATE}
+    };
+    let active = session;
+    let resolve;
+    let applied = 0;
+    const calls = [];
+    const {submitCapture} = liveHandlers(['submitCapture'], {
+        current: value => value === active, canCapture, visible: () => true,
+        stopCapture: value => { value.capture = null; track.enabled = false; },
+        renderLive() {}, encodeWav, base: () => '/sessions/session', crypto: {randomUUID: () => 'request'},
+        api(url, options) { calls.push({url, options, mic: track.enabled}); return new Promise(done => { resolve = done; }); },
+        applyState() { applied++; }
+    });
+    const first = submitCapture(session);
+    await submitCapture(session);
+    assert.equal(calls.length, 1);
+    const [{url, options, mic}] = calls;
+    assert.equal(mic, false);
+    assert.equal(url, '/sessions/session/turns');
+    assert.equal(options.headers['Content-Type'], 'audio/wav');
+    assert.equal(options.headers['X-Request-Id'], 'request');
+    assert.equal(Buffer.from(options.rawBody).readUInt32LE(40), speech.length * 2);
+    active = null;
+    resolve({sessionId: 'session', phase: 'SPEECH_READY', turnId: 'next'});
+    await first;
+    assert.equal(applied, 0);
+});
+
+test('skip stops the replay immediately and wins over simultaneous submit', async () => {
+    const session = {state: {check: {id: 'check'}}, phase: 'CHECK', replaying: true, ui: {}};
+    const calls = [];
+    let resolve;
+    let active = session;
+    let applied = 0;
+    const {resolveCheck} = liveHandlers(['resolveCheck'], {
+        current: value => value === active,
+        stopPlayback: value => { value.replaying = false; },
+        renderLive() {}, base: () => '/sessions/session', crypto: {randomUUID: () => 'request'},
+        sessionPost(value, url, options) {
+            calls.push({url, action: options.body.action, replaying: value.replaying});
+            return new Promise(done => { resolve = done; });
+        },
+        applyState() { applied++; }
+    });
+    const first = resolveCheck(session, 'SKIP');
+    await resolveCheck(session, 'SUBMIT', {choiceId: 'A'});
+    assert.deepEqual(calls, [{url: '/sessions/session/checks/check/resolve', action: 'SKIP', replaying: false}]);
+    active = null;
+    resolve({phase: 'LEARNER'});
+    await first;
+    assert.equal(applied, 0);
+});
+
+test('WAV encoder downsamples live mic frames to the strict mono signed PCM contract', () => {
+    const frames = [new Float32Array([0.5, 0.5, 0.5]), new Float32Array([-0.5, -0.5, -0.5])];
+    const wav = Buffer.from(encodeWav(frames, 48000));
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(wav.readUInt32LE(4), wav.length - 8);
+    assert.equal(wav.toString('ascii', 8, 16), 'WAVEfmt ');
+    assert.equal(wav.readUInt32LE(16), 16);
+    assert.equal(wav.readUInt16LE(20), 1);
+    assert.equal(wav.readUInt16LE(22), 1);
+    assert.equal(wav.readUInt32LE(24), 16000);
+    assert.equal(wav.readUInt32LE(28), 32000);
+    assert.equal(wav.readUInt16LE(32), 2);
+    assert.equal(wav.readUInt16LE(34), 16);
+    assert.equal(wav.toString('ascii', 36, 40), 'data');
+    assert.equal(wav.readUInt32LE(40), 4);
+    assert.equal(wav.readInt16LE(44), 16383);
+    assert.equal(wav.readInt16LE(46), -16384);
+    const frame44100 = new Float32Array(882).fill(.25);
+    assert.equal(encodeWav([frame44100], 44100).byteLength, 684);
+    assert.ok(MAX_RECORD_MS < 60000);
+});
+
+function speaker() {
+    const sources = [];
+    let outputTime = 0;
+    const context = {
+        currentTime: 4, state: 'running', destination: {},
+        getOutputTimestamp: () => ({contextTime: outputTime, performanceTime: 10}),
+        createBufferSource() {
+            const source = {connect() {}, disconnect() {}, start() {}, stop() { this.onended?.(); }};
+            sources.push(source);
+            return source;
+        }
+    };
+    return {context, sources, finished: time => { outputTime = time; }};
+}
+
+test('a natural playback end waits for the device tail, then replay uses the exact completed turn', async () => {
+    const {context, sources, finished} = speaker();
+    const audio = {duration: 2};
+    const replay = {audio, turnId: 'current', completed: false};
+    const check = {phase: 'CHECK', turnId: 'current', check: {id: 'one'}};
+    const completed = new Promise(resolve => playBuffer(context, audio, () => { replay.completed = true; resolve(); }));
+    sources[0].onended();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(canReplay(check, replay), false);
+    finished(6);
+    await completed;
+    assert.equal(canReplay({...check, turnId: 'previous'}, replay), false);
+    assert.equal(canReplay({...check, phase: 'PLAYING'}, replay), false);
+    assert.equal(canReplay(check, replay), true);
+    const stop = playBuffer(context, replay.audio, () => assert.fail('replay was stopped'));
+    assert.strictEqual(sources[1].buffer, sources[0].buffer);
+    stop();
+});
+
+test('cancel before device output completion cannot become a natural end', async () => {
+    const {context, sources} = speaker();
+    context.state = 'suspended';
+    let completed = 0;
+    const stop = playBuffer(context, {duration: 1}, () => completed++);
+    sources[0].onended();
+    stop();
+    await new Promise(resolve => setTimeout(resolve, 35));
+    assert.equal(completed, 0);
+});
+
+test('audio worklet emits fixed mono frames across render quantum boundaries', () => {
+    const frames = [];
+    let processor;
+    const file = path.join(__dirname, '../../main/resources/static/js/teacher-capture.js');
+    vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
+        sampleRate: 48000,
+        AudioWorkletProcessor: class { port = {postMessage: frame => frames.push(frame), close() {}}; },
+        registerProcessor(name, implementation) { assert.equal(name, 'teacher-capture'); processor = new implementation(); }
+    });
+    for (let i = 0; i < 7; i++) processor.process([[new Float32Array(128).fill(0.1)]]);
+    assert.equal(frames.length, 0);
+    processor.process([[new Float32Array(128).fill(0.2)]]);
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].length, 960);
+    assert.ok(Math.abs(frames[0][895] - 0.1) < 0.001);
+    assert.ok(Math.abs(frames[0][896] - 0.2) < 0.001);
+    processor.port.onmessage();
+    assert.equal(processor.process([[new Float32Array(128)]]), false);
+});

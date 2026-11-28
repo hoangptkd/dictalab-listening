@@ -32,6 +32,9 @@ on:
       - '!src/main/resources/templates/**'
       - '!src/test/js/**'
       - 'src/main/resources/static/js/conversation.js'
+      - 'src/main/resources/static/js/teacher*.js'
+      - 'src/main/resources/static/css/teacher.css'
+      - 'src/test/js/teacher.test.cjs'
       - 'src/main/resources/static/js/model-demo.js'
       - 'compose.yaml'
       - '.dockerignore'
@@ -117,17 +120,17 @@ jobs:
           TEST_GEMINI_REDIS_URL: redis://127.0.0.1:6379/15
           TEST_PROVIDER_ADMIN_DSN: postgresql://postgres:fixture-only@127.0.0.1:15549/postgres
         run: python -m pytest -q services/ai-generation/tests services/model-serving/test_server.py tools/ai-eval training/tests/test_generate_teacher_data.py training/tests/test_benchmark_teacher.py training/tests/test_prepare_dataset.py
-      - name: Prompt evaluation browser contracts
+      - name: Prompt evaluation and Voice Teacher browser contracts
         run: |
           node --check src/main/resources/static/js/ai-evaluation.js
-          node --test src/test/js/ai-evaluation.test.cjs
+          node --test src/test/js/ai-evaluation.test.cjs src/test/js/teacher.test.cjs
       - name: Java unit contracts when not covered by Core CI
         if: ${{ !inputs.core-unit-covered }}
         run: mvn --batch-mode --no-transfer-progress -Dtest=AiCacheMetricsTest,AiCallObservationTest,AiEvaluationStudioTest,ScenarioProgramTest,ScenarioContentTest,ScenarioAssessmentTest,ScenarioHarnessTest,ScenarioRecoveryTest,AuroraSchemaValidationTest,ConversationShadowContractTest,ConversationB1EvidenceTest,ConversationLevelProfileTest,ConversationLocalClientTest,ConversationGenerationPromptTest,ConversationPythonClientTest,ConversationRolloutTest,ConversationContentTest,TtsServiceTest,AiPlatformClientTest,GeminiClientTest,GeminiProviderPropertiesTest,GeminiQuotaCoordinatorTest,AiProviderRegistryTest test
       - name: Java integration and Redis contracts
         env:
           TEST_GEMINI_REDIS_URL: redis://127.0.0.1:6379/15
-        run: mvn --batch-mode --no-transfer-progress -Dtest=ScenarioIntegrationTest,ScenarioEngineIntegrationTest,ScenarioDisabledIntegrationTest,ConversationIntegrationTest,ConversationUxIntegrationTest,ModelDemoIntegrationTest,GeminiAdminControllerTest,SpaRoutingTest,AiBackgroundJobsIntegrationTest,AiUsageBudgetIntegrationTest,CoachServiceIntegrationTest,CoachLocalServiceIntegrationTest,CoachLocalQueueIntegrationTest,GeminiQuotaRedisIntegrationTest,ListeningComprehensionIntegrationTest test
+        run: mvn --batch-mode --no-transfer-progress -Dtest=ScenarioIntegrationTest,ScenarioEngineIntegrationTest,ScenarioDisabledIntegrationTest,ConversationIntegrationTest,ConversationUxIntegrationTest,ModelDemoIntegrationTest,GeminiAdminControllerTest,SpaRoutingTest,AiBackgroundJobsIntegrationTest,AiUsageBudgetIntegrationTest,CoachServiceIntegrationTest,CoachLocalServiceIntegrationTest,CoachLocalQueueIntegrationTest,GeminiQuotaRedisIntegrationTest,ListeningComprehensionIntegrationTest,TeacherVoiceIntegrationTest,TeacherProfileHistoryIntegrationTest test
       - name: Java to Python to fake Ollama smoke
         run: python tools/ai-eval/smoke.py
       - name: Private registry migration, backup restore and database isolation

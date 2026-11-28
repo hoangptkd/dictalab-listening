@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
 public class AiPlatformClient {
     private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(3)).build();
+    @org.springframework.beans.factory.annotation.Value("${dictalab.ai.platform.text-model:gemini-3.5-flash-lite}")
+    private String teacherTextModel;
     private final ObjectMapper json;
     private final AiPlatformProperties config;
     private final TtsProperties ttsConfig;
@@ -72,8 +74,51 @@ public class AiPlatformClient {
         }
     }
 
+    public String teacherTranscribe(byte[] wav) {
+        byte[] result = teacherAudioRequest("/v1/teacher/speech-to-text", "audio/wav", wav,
+                "application/json", 16_000);
+        JsonNode text = json.readTree(result).path("text");
+        if (!text.isTextual() || text.asText().length() > 2000)
+            throw new IllegalStateException("Invalid teacher transcription");
+        return text.asText().strip();
+    }
+
+    public byte[] teacherSpeech(String text, String language) {
+        return teacherAudioRequest("/v1/teacher/text-to-speech", "application/json",
+                json.writeValueAsBytes(Map.of("text", text, "language", language)), "audio/wav", 3_000_000);
+    }
+
+    private byte[] teacherAudioRequest(String path, String type, byte[] bytes, String output, int limit) {
+        if (!textConfigured()) throw new IllegalStateException("Teacher audio transport is not configured");
+        var timeout = Duration.ofSeconds(32);
+        var request = HttpRequest.newBuilder(URI.create(config.baseUrl() + path))
+                .header("X-Service-Token", config.serviceToken()).header("Content-Type", type)
+                .timeout(timeout).POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
+        var pending = http.sendAsync(request, response -> BoundedProviderBody.bytes(limit));
+        try {
+            var response = pending.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            String media = response.headers().firstValue("Content-Type").orElse("").split(";", 2)[0].trim();
+            if (response.statusCode() != 200 || !output.equalsIgnoreCase(media))
+                throw new IllegalStateException("Teacher audio transport failed");
+            return response.body();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Teacher audio request interrupted");
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+            throw new IllegalStateException("Teacher audio outcome unknown");
+        } finally { pending.cancel(true); }
+    }
+
     /** Synchronous execution only. Core keeps domain validation and caller budget reservations. */
     public JsonNode completeText(String instruction, String input, String model, Duration timeout) {
+        return completeText(instruction, input, model, timeout, false);
+    }
+
+    public JsonNode completeTeacherText(String instruction, String input) {
+        return completeText(instruction, input, teacherTextModel, Duration.ofSeconds(35), true);
+    }
+
+    private JsonNode completeText(String instruction, String input, String model, Duration timeout, boolean metadataOnly) {
         if (!textConfigured()) throw new IllegalStateException("AI text transport requires a strong service token");
         if (instruction == null || instruction.isBlank() || instruction.length() > 48000
                 || input == null || input.isBlank() || input.length() > 120000
@@ -89,6 +134,7 @@ public class AiPlatformClient {
         var builder = HttpRequest.newBuilder(URI.create(config.baseUrl() + "/v1/text/completions"))
                 .timeout(timeout).header("X-Service-Token", config.serviceToken())
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
+        if (metadataOnly) builder.header("X-AI-Privacy", "metadata-only");
         if (AiCallObservation.active()) builder.header("X-AI-Observe", "usage");
         var request = builder.build();
         AiCallObservation.remoteStarted();

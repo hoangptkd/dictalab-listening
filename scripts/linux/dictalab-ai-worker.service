@@ -10,6 +10,7 @@ User=dictalab-ai
 Group=dictalab-ai
 WorkingDirectory=/opt/dictalab/services/current/ai
 EnvironmentFile=/etc/dictalab/ai.env
+UnsetEnvironment=DICTALAB_AI_TEACHER_SPEECH_ENABLED
 Environment=PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1
 Environment=DICTALAB_AI_REGISTRY_DIR=/opt/dictalab/services/current/artifacts/prompts
 Environment=DICTALAB_AI_JOBS_DATABASE=/var/lib/dictalab-ai/jobs.sqlite3

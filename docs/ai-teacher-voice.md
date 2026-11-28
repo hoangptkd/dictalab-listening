@@ -1,0 +1,28 @@
+# AI Teacher trên web
+
+AI Teacher và Free Conversation dùng chung một phiên thoại theo lượt tại /ai-teacher. Hồ sơ và transcript đã đóng nằm trong Core. Gemini đã cấu hình trong DictaLab nhận dạng giọng nói và tạo phản hồi có cấu trúc. Cartesia tạo WAV. Listening Check phát lại buffer của chính lượt Teacher đã nghe. Lượt thường gọi nhận dạng, sinh lời đáp và tổng hợp giọng mỗi bước một lần. Replay, MCQ và Skip xử lý tại trình duyệt hoặc Core. Short Answer có một lần gọi chấm ý. Tổng kết và quan sát hồ sơ dùng chung một lần gọi khi phiên có bằng chứng.
+
+## Cấu hình thử nghiệm
+
+Mặc định tính năng tắt. Áp dụng Flyway V57/V58 qua quy trình owner tại môi trường cần thử, sau khi kiểm tra đúng checkout và schema. Core vẫn dùng cờ tắt hạn mức ứng dụng theo chính sách repo. AI emergency stop, xác thực, CSRF, cooldown provider và kiểm tra quyền dữ liệu vẫn có hiệu lực.
+
+- Core có DICTALAB_TEACHER_ENABLED=true và text provider/model khớp registry của AI API. Kiểm tra DICTALAB_AI_TEXT_PROVIDER, DICTALAB_AI_TEXT_MODEL và service token đã cấu hình.
+- AI API có DICTALAB_AI_TEXT_GATEWAY_ENABLED=true, DICTALAB_AI_TEACHER_SPEECH_ENABLED=true trong cấu hình riêng. Kiểm tra model và nguồn Gemini đang dùng nhận được audio inline. Voice dùng cùng registry của AI API và gửi đến máy chủ Google Gemini. Đường dẫn tương thích giao thức của Google có từ openai trong URL và dùng credential Gemini. Cartesia dùng cấu hình đang có với endpoint chính thức. AI Teacher giữ giọng tiếng Anh đã cấu hình và dùng giọng tiếng Việt Ngoc khi cần giải thích bằng tiếng Việt. Các recipe Scenario vẫn thuộc luồng bài nghe.
+- Chạy bằng launcher local chuẩn tại checkout đang được sử dụng cho kiểm thử. Browser/API local dùng tài khoản Scenario Local QA, ID 14. Đăng xuất phiên QA tạm khi xong. Quy trình chạy và tài khoản được mô tả trong [hướng dẫn local](local-development.md).
+
+## Kiểm thử phát hành
+
+Dùng ba tài liệu [phạm vi](AI_TEACHER_SCOPE.md), [khảo sát](AI_TEACHER_REPO_AUDIT.md) và [kế hoạch](AI_TEACHER_IMPLEMENTATION_PLAN.md) làm kịch bản. Mock xác nhận chuyển lượt và dữ liệu. Nghe trực tiếp bằng Chrome desktop và trình duyệt mobile để xác nhận quyền mic, khoảng ngừng khi nghĩ, chế độ thủ công, lời Anh/Việt/xen ngôn ngữ, độ trễ từ cuối lượt đến tiếng đầu, replay đúng audio, feedback tự tiếp tục và việc đóng phiên khi mạng đứt.
+
+Đường Voice chuyển WAV trong bộ nhớ và có no-store. Trước khi bật cho người học thật, xác nhận proxy không spool/cache audio và chính sách xử lý/lưu giữ của provider cho đúng project đang dùng. Cartesia mô tả hành vi không giữ input/output khi đã bật Zero Data Retention trên tài khoản. Kiểm tra chính thiết lập đó. [Cartesia DPA](https://www.cartesia.ai/legal/dpa) · [Điều khoản dữ liệu Gemini API trả phí](https://aistudio.google.com/docs/terms#data-use-paid)
+
+## Kiểm thử hồi quy
+
+~~~powershell
+node --test src/test/js/teacher.test.cjs
+mvn "-Dtest=TeacherVoiceIntegrationTest,TeacherProfileHistoryIntegrationTest" test
+mvn -Preliability "-Dtest=TeacherVoiceIntegrationTest,TeacherProfileHistoryIntegrationTest,ScenarioMigrationIntegrationTest" test
+python -m pytest -q services/ai-generation/tests/test_teacher_speech.py services/ai-generation/tests/test_text_gateway.py services/ai-generation/tests/test_tts_providers.py services/ai-generation/tests/test_observability.py
+~~~
+
+Phép thử provider dùng registry Gemini hiện có và mẫu câu tổng hợp tiếng Anh, tiếng Việt. Cartesia trả WAV hợp lệ. Gemini 3.5 Flash-Lite giữ nội dung chính trong mẫu tiếng Anh, tiếng Việt giọng Ngoc và mẫu ghép hai ngôn ngữ. Mẫu ghép vẫn có từ tiếng Việt bị nhận sai. Cần đánh giá thêm bằng mic thật, câu xen hai ngôn ngữ tự nhiên và độ trễ toàn lượt trước khi bật cho người học.
