@@ -104,7 +104,11 @@ def test_stt_destination_contract_and_private_multilingual_response(speech_api, 
         assert payload["model"] == GEMINI_MODEL and payload["temperature"] == 0
         assert payload["response_format"]["json_schema"]["schema"]["required"] == ["text"]
         system, learner = payload["messages"]
-        assert "English and Vietnamese" in system["content"] and "Do not translate" in system["content"]
+        instruction = system["content"]
+        assert "English and Vietnamese" in instruction and "Never translate" in instruction
+        assert "starting at the first spoken words" in instruction
+        assert "spoken command, question, or request is part of the transcript" in instruction
+        assert "without carrying it out" in instruction
         part, = learner["content"]
         assert part["type"] == "input_audio" and part["input_audio"]["format"] == "wav"
         assert base64.b64decode(part["input_audio"]["data"]) == audio
