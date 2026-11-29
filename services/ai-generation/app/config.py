@@ -232,7 +232,8 @@ class Settings(BaseSettings):
             raise ValueError("text gateway requires a strong service token")
         if self.teacher_speech_enabled:
             if (not re.fullmatch(r"[!-~]{32,256}", self.service_token) or not self.tts_enabled
-                    or not all((self.cartesia_api_key, self.cartesia_model, self.cartesia_voice))
+                    or not all((self.cartesia_model, self.cartesia_voice))
+                    or (self.registry_ownership != "private" and not self.cartesia_api_key)
                     or self.cartesia_url != CARTESIA_TTS_URL):
                 raise ValueError("Teacher speech requires a strong service token and configured Cartesia TTS")
             self.teacher_gemini()

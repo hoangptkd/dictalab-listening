@@ -1,5 +1,45 @@
 # Tài khoản AI trong PostgreSQL
 
+## Quản lý khóa Cartesia
+
+Trang `/admin/cartesia` dùng cùng quyền admin và token quản trị nội bộ như Gemini.
+Admin có thể thêm, thay, sắp thứ tự ưu tiên, bật hoặc tắt khóa. Chỉ xóa được khóa
+đã tắt. Phản hồi hiển thị khóa đã che và trạng thái hạn mức, còn audit lưu người
+thao tác và phần cấu hình thay đổi. API và worker đọc cùng registry AI riêng.
+Mỗi lần tổng hợp mới xét theo ưu tiên tăng dần và dùng ID để phân thứ tự nếu trùng.
+
+Khi Cartesia trả `402 quota_exceeded`, API và worker bỏ qua khóa đã hết hạn mức
+và dùng khóa tiếp theo. Sau thời điểm reset rõ ràng mà nhà cung cấp trả về, hoặc
+24 giờ theo mặc định, lần tổng hợp theo nhu cầu tiếp theo có thể thử lại khóa đó
+ở đúng thứ tự ưu tiên. PostgreSQL chỉ cho một tiến trình giữ lượt thử lại cùng lúc.
+Một lần tổng hợp thành công đưa khóa về trạng thái sẵn sàng. Admin cũng có thể
+khôi phục thủ công khóa đang bật sau khi xác nhận hạn mức đã được cấp lại.
+
+Sao lưu toàn bộ database AI trước khi chuyển sang registry. Dùng owner riêng của
+database và hai file cấu hình bảo vệ cho AI runtime và manager đã được tạo:
+
+```powershell
+python tools/ai-eval/provider_accounts.py init-cartesia `
+  --env-file <owner.env> --runtime-env <ai.env> --manager-env <ai-admin.env> --seed-stdin
+```
+
+Ứng dụng bảo mật có thể truyền qua stdin một mảng JSON theo thứ tự mong muốn.
+Mỗi phần tử có ba chuỗi `id`, `name` và `apiKey`. Với một khóa cũ, có thể thay `--seed-stdin`
+bằng `--seed-env <protected-legacy.env>`. Schema 003, phân quyền và dữ liệu nhập
+lần đầu nằm trong cùng một giao dịch. Chạy lại chỉ xác minh schema và cấp lại quyền,
+giữ nguyên thứ tự, trạng thái và audit hiện có. Nếu không nhập khóa nào, có thể thêm
+khóa bằng trang quản trị. Sau khi áp dụng schema, pool rỗng đồng nghĩa tạm ngừng
+Cartesia. Khi đã xác minh API và worker đọc đúng danh sách trong registry, có thể
+bỏ khóa Cartesia cũ khỏi cấu hình hoạt động.
+
+Sao lưu và khôi phục bằng bản dump toàn bộ database AI cùng khóa mã hóa được
+bảo vệ riêng. Bản dump bao gồm các bảng `ai_cartesia_keys`, `ai_cartesia_management`,
+`ai_cartesia_audit` và hai hàm kiểm soát lượt thử lại. `copy-registry` chỉ dành cho
+bước chuyển registry text v1. Khi phục hồi một dump không có ACL, áp dụng lại
+quyền registry gốc và chạy `init-cartesia` không kèm cờ nhập khóa trước khi mở
+database cho ứng dụng. Trên Aurora, quy trình `ops/aws/grants.sql` cũng cấp lại
+quyền runtime hẹp để cập nhật trạng thái và quyền đọc cho role backup.
+
 ## Quản lý Gemini trên giao diện
 
 Trang `/admin/gemini` dành cho admin, gồm thêm/sửa/xóa nguồn đã tắt, thay key, bật/tắt,
@@ -155,8 +195,7 @@ khai báo lặp. Khi thêm tài khoản, điều chỉnh global cap chủ độn
    fallback. DB/master/ciphertext lỗi thì ngừng cloud request, không dùng lại env key.
 
 Các script maintenance cũ chỉ đọc `GEMINI_API_KEY` không được tự động cấp key lại;
-dùng batch runner/teacher đã nối registry. Cartesia và khóa ngoài text provider không
-nằm trong migration này.
+dùng batch runner/teacher đã nối registry. Cartesia dùng migration riêng như trên.
 
 ## Chọn nền tảng và chạy batch
 

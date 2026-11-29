@@ -2,6 +2,8 @@ import base64
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 from unittest.mock import patch
@@ -497,3 +499,78 @@ async def test_postgres_key_rotation_reaches_new_workflows_only(postgres_setting
         await ModelGateway(runtime, client).complete([], {}, time.monotonic() + 3, "after")
         await existing.complete([], {}, time.monotonic() + 3, "in_flight")
     assert keys == ["Bearer fake-secret-only", "Bearer fake-new-key", "Bearer fake-secret-only"]
+
+
+def test_cartesia_runtime_and_admin_share_ordered_key_states(admin_client, postgres_settings):
+    import psycopg
+    from app.registry_migration import initialize_cartesia
+    from app.provider_registry import claim_cartesia_probe, list_cartesia_keys, record_cartesia_exhaustion, restore_cartesia_key
+
+    cfg, client = postgres_settings, admin_client
+    path = "/v1/admin/cartesia"
+    primary = {"id": "primary", "name": "Primary", "apiKey": "fake-cartesia-primary"}
+    backup = {"id": "backup", "name": "Backup", "apiKey": "fake-cartesia-backup"}
+    migrate = lambda seeds: initialize_cartesia(cfg.owner_dsn, cfg.reader_dsn, cfg.provider_admin_database_url,
+                                                  master=MASTER, seed_keys=seeds)
+    read = lambda: list_cartesia_keys(cfg.reader_dsn, MASTER)
+    assert read() is None
+    with pytest.raises(ValueError):
+        migrate([primary, backup | {"apiKey": "invalid with spaces"}])
+    assert read() is None
+    assert migrate([primary, backup]) == (True, 2)
+    assert [key.id for key in read()] == ["primary", "backup"]
+    assert primary["apiKey"] not in repr(read())
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), connect(cfg.reader_dsn, readonly=False) as db:
+        db.execute("UPDATE public.ai_cartesia_keys SET enabled=FALSE")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), connect(cfg.provider_telemetry_database_url) as db:
+        db.execute("SELECT public.ai_cartesia_claim_probe('primary',NULL,NULL)")
+
+    assert client.get(path, headers={"X-Provider-Admin-Token": "wrong"}).status_code == 401
+    invalid = client.post(path + "/third", json={"apiKey": "fake-cartesia-invalid-body"})
+    assert invalid.status_code == 400 and "fake-cartesia-invalid-body" not in invalid.text
+    data = client.get(path).json()
+    assert data["revision"] == 1 and [key["status"] for key in data["keys"]] == ["enabled", "enabled"]
+    assert all(key["key_mask"] == "••••••••" for key in data["keys"])
+    assert "fake-cartesia-" not in json.dumps(data)
+    duplicate = {"revision": 1, "name": "Duplicate", "priority": 2, "enabled": True, "apiKey": primary["apiKey"]}
+    assert client.post(path + "/duplicate", json=duplicate).status_code == 409
+
+    first = read()[0]
+    record_cartesia_exhaustion(cfg.reader_dsn, first)
+    assert not read()[0].probe_due and not claim_cartesia_probe(cfg.reader_dsn, first)
+    data = client.get(path).json()
+    exhausted = data["keys"][0]
+    assert exhausted["status"] == "exhausted"
+    assert datetime.fromisoformat(exhausted["retry_at"]) - datetime.fromisoformat(exhausted["exhausted_at"]) == timedelta(hours=24)
+    with connect(cfg.owner_dsn, readonly=False) as db:
+        db.execute("UPDATE public.ai_cartesia_keys SET retry_at=CURRENT_TIMESTAMP WHERE id='primary'")
+    first = read()[0]
+    assert first.probe_due
+    with ThreadPoolExecutor(2) as workers:
+        leases = list(workers.map(lambda _: claim_cartesia_probe(cfg.reader_dsn, first), range(2)))
+    active = [lease for lease in leases if lease]
+    assert len(active) == 1
+    assert client.get(path).json()["keys"][0]["status"] == "probing"
+    restore_cartesia_key(cfg.reader_dsn, first, probe=uuid4())
+    assert read()[0].exhausted
+    restore_cartesia_key(cfg.reader_dsn, first, probe=active[0])
+    assert not read()[0].exhausted
+
+    reset = datetime.now(timezone.utc) + timedelta(hours=2)
+    record_cartesia_exhaustion(cfg.reader_dsn, first, reset)
+    assert datetime.fromisoformat(client.get(path).json()["keys"][0]["retry_at"]) == reset
+    assert client.post(path + "/primary/restore", json={"revision": 1}).status_code == 200
+    record_cartesia_exhaustion(cfg.reader_dsn, first)
+    assert not read()[0].exhausted
+
+    settings = {"revision": 2, "name": "Primary disabled", "priority": 3, "enabled": False}
+    assert client.put(path + "/primary", json=settings).status_code == 200
+    assert migrate([primary | {"apiKey": "fake-new-seed"}]) == (False, 0)
+    assert [key.api_key for key in read()] == [backup["apiKey"]]
+    assert client.get(path).json()["keys"][1]["status"] == "disabled"
+    assert client.delete(path + "/backup?revision=3").status_code == 409
+    assert client.delete(path + "/primary?revision=3").status_code == 200
+    with connect(cfg.owner_dsn) as db:
+        audit_rows = db.execute("SELECT key_id, action, changes FROM public.ai_cartesia_audit ORDER BY id").fetchall()
+        assert [row["action"] for row in audit_rows] == ["created", "created", "restored", "updated", "deleted"]
+        assert "fake-cartesia-" not in json.dumps(audit_rows)

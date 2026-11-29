@@ -1,10 +1,14 @@
 """Operator-only migration/snapshot helpers for the private AI registry."""
 import hashlib
 from pathlib import Path
+from uuid import uuid4
 
-from .provider_registry import connect, decrypt_key, validate_endpoint
+from psycopg import sql
+
+from .provider_registry import connect, decrypt_key, encode_cartesia_key, registry_target, validate_endpoint
 
 SCHEMA = Path(__file__).with_name("sql") / "001_provider_registry.sql"
+CARTESIA_SCHEMA = SCHEMA.with_name("003_cartesia_registry.sql")
 
 
 def schema_checksum():
@@ -47,7 +51,8 @@ def verify_private(db, *, runtime=False):
                 AND (has_schema_privilege(current_user,oid,'CREATE')
                     OR nspowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))) OR
             EXISTS(SELECT 1 FROM pg_class WHERE oid IN (
-                'public.ai_provider_pools'::regclass,'public.ai_provider_accounts'::regclass,'public.ai_registry_schema'::regclass)
+                'public.ai_provider_pools'::regclass,'public.ai_provider_accounts'::regclass,'public.ai_registry_schema'::regclass,
+                to_regclass('public.ai_cartesia_keys'),to_regclass('public.ai_cartesia_management'),to_regclass('public.ai_cartesia_audit'))
                 AND (has_table_privilege(current_user,oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,SELECT WITH GRANT OPTION')
                     OR has_any_column_privilege(current_user,oid,'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
                     OR relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))) AS allowed""").fetchone()
@@ -68,6 +73,67 @@ def initialize(dsn):
         db.execute("CREATE TABLE ai_registry_schema (version INTEGER PRIMARY KEY, checksum VARCHAR(64) NOT NULL)")
         db.execute("REVOKE ALL ON ai_registry_schema FROM PUBLIC")
         db.execute("INSERT INTO ai_registry_schema VALUES (1,%s)", (schema_checksum(),))
+
+
+def initialize_cartesia(dsn, runtime_dsn, manager_dsn=None, *, master=None, seed_keys=()):
+    """Owner-only migration and atomic first-install legacy key import."""
+    migration = CARTESIA_SCHEMA.read_text(encoding="utf-8")
+    checksum = hashlib.sha256(migration.encode()).hexdigest()
+    with connect(dsn, readonly=False) as db:
+        verify_private(db)
+        owner = identity(db)
+
+        def role(target_dsn, *, runtime=False):
+            if registry_target(target_dsn) != registry_target(dsn):
+                raise ValueError("Cartesia roles must use the same private registry database")
+            with connect(target_dsn) as target:
+                if runtime:
+                    verify_private(target, runtime=True)
+                else:
+                    restricted_role(target)
+                target_id = identity(target)
+            if target_id["role"] == owner["role"] or any(
+                    target_id[key] != owner[key] for key in ("database", "server", "port")):
+                raise ValueError("Cartesia roles must be restricted, distinct roles on the same database")
+            return target_id["role"]
+
+        runtime_role = role(runtime_dsn, runtime=True)
+        manager_role = role(manager_dsn) if manager_dsn else None
+        if runtime_role == manager_role:
+            raise ValueError("Cartesia manager must use a distinct role from runtime")
+        db.execute("SELECT pg_advisory_xact_lock(6028102803)")
+        existing = db.execute("SELECT to_regclass('public.ai_cartesia_management') AS name").fetchone()["name"]
+        if existing:
+            if db.execute("SELECT checksum FROM public.ai_cartesia_management WHERE singleton=1").fetchone() != {"checksum": checksum}:
+                raise ValueError("Cartesia registry migration checksum mismatch")
+        else:
+            db.execute(migration)
+            db.execute("INSERT INTO public.ai_cartesia_management(singleton, revision, checksum) VALUES(1,%s,%s)",
+                (int(bool(seed_keys)), checksum))
+            for priority, seed in enumerate(seed_keys):
+                if set(seed) != {"id", "name", "apiKey"} or not all(isinstance(value, str) for value in seed.values()):
+                    raise ValueError("Invalid Cartesia seed entry")
+                key_id, name = seed["id"], seed["name"].strip()
+                ciphertext, fingerprint = encode_cartesia_key(master, key_id, seed["apiKey"])
+                db.execute("""INSERT INTO public.ai_cartesia_keys(id,name,api_key_ciphertext,api_key_fingerprint,version,priority,enabled)
+                    VALUES (%s,%s,%s,%s,%s,%s,TRUE)""", (key_id, name, ciphertext, fingerprint, uuid4(), priority))
+                db.execute("""INSERT INTO public.ai_cartesia_audit(actor_id,key_id,action,changes)
+                    VALUES (0,%s,'created','{"apiKey":"added"}')""", (key_id,))
+
+        runtime_role = sql.Identifier(runtime_role)
+        # A custom-format backup may be restored without ACLs, which restores PUBLIC EXECUTE by default.
+        db.execute("""REVOKE ALL ON FUNCTION public.ai_cartesia_claim_probe(TEXT, UUID, UUID),
+            public.ai_cartesia_record_result(TEXT, UUID, UUID, TIMESTAMPTZ, BOOLEAN) FROM PUBLIC""")
+        db.execute(sql.SQL("GRANT SELECT ON public.ai_cartesia_keys TO {}").format(runtime_role))
+        db.execute(sql.SQL("""GRANT EXECUTE ON FUNCTION public.ai_cartesia_claim_probe(TEXT, UUID, UUID),
+            public.ai_cartesia_record_result(TEXT, UUID, UUID, TIMESTAMPTZ, BOOLEAN) TO {}""").format(runtime_role))
+        if manager_role:
+            manager_role = sql.Identifier(manager_role)
+            db.execute(sql.SQL("GRANT SELECT,INSERT,UPDATE,DELETE ON public.ai_cartesia_keys TO {}").format(manager_role))
+            db.execute(sql.SQL("GRANT SELECT(singleton, revision), UPDATE(revision) ON public.ai_cartesia_management TO {}").format(manager_role))
+            db.execute(sql.SQL("GRANT INSERT ON public.ai_cartesia_audit TO {}").format(manager_role))
+            db.execute(sql.SQL("GRANT USAGE ON SEQUENCE public.ai_cartesia_audit_id_seq TO {}").format(manager_role))
+    return not existing, len(seed_keys) if not existing else 0
 
 
 def snapshot(db, master):

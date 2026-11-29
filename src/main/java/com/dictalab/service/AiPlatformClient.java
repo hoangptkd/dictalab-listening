@@ -75,7 +75,7 @@ public class AiPlatformClient {
     }
 
     public String teacherTranscribe(byte[] wav) {
-        byte[] result = teacherAudioRequest("/v1/teacher/speech-to-text", "audio/wav", wav,
+        byte[] result = audioRequest("/v1/teacher/speech-to-text", "audio/wav", wav,
                 "application/json", 16_000);
         JsonNode text = json.readTree(result).path("text");
         if (!text.isTextual() || text.asText().length() > 2000)
@@ -86,12 +86,18 @@ public class AiPlatformClient {
     public byte[] teacherSpeech(String text, String language, String voice) {
         var payload = json.createObjectNode().put("text", text).put("language", language);
         if (voice != null) payload.put("voice", voice);
-        return teacherAudioRequest("/v1/teacher/text-to-speech", "application/json",
+        return audioRequest("/v1/teacher/text-to-speech", "application/json",
                 json.writeValueAsBytes(payload), "audio/wav", 3_000_000);
     }
 
-    private byte[] teacherAudioRequest(String path, String type, byte[] bytes, String output, int limit) {
-        if (!textConfigured()) throw new IllegalStateException("Teacher audio transport is not configured");
+    public byte[] cartesiaSpeech(String text) {
+        byte[] wav = audioRequest("/v1/tts/cartesia/wav", "application/json",
+                json.writeValueAsBytes(Map.of("text", text)), "audio/wav", 3_000_000);
+        return WavAudio.finalizeAndValidate(wav);
+    }
+
+    private byte[] audioRequest(String path, String type, byte[] bytes, String output, int limit) {
+        if (!textConfigured()) throw new IllegalStateException("Audio transport is not configured");
         var timeout = Duration.ofSeconds(32);
         var request = HttpRequest.newBuilder(URI.create(config.baseUrl() + path))
                 .header("X-Service-Token", config.serviceToken()).header("Content-Type", type)

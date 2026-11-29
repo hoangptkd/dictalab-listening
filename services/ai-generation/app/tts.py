@@ -1,17 +1,25 @@
 """Shared TTS providers and bounded WAV transport. Audio is returned privately to Core."""
+import asyncio
 import base64
 import io
+import json
+import logging
 import time
 import wave
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator, model_serializer
 
 from .coach import StrictModel
+from .providers.base import ProviderError
 from .redaction import redact_string
 
 MAX_AUDIO_BYTES = 3_000_000
 CARTESIA_TTS_URL = "https://api.cartesia.ai/tts/bytes"
+MAX_CARTESIA_ERROR_BYTES = 8192
+logger = logging.getLogger(__name__)
 PROMPT_VERSION = "TTS_WAV_V1"
 # Preserve provenance and queued-job fingerprints for recipes created before provider selection.
 LEGACY_SCENARIO_PROMPT_HASH = "be3eaa2824a9727a70bf4975c1b1caffe31176bc2fad82092cd32de4d4c0837d"
@@ -127,6 +135,96 @@ class CartesiaProvider:
                 {"Cartesia-Version": version})
 
 
+class CartesiaUnavailable(ProviderError):
+    """No eligible account or the private account registry could not be used."""
+
+
+class _CartesiaCreditsExhausted(Exception):
+    def __init__(self, retry_at):
+        super().__init__("Cartesia credits exhausted")
+        self.retry_at = retry_at
+
+
+def _credit_retry_at(value):
+    now = datetime.now(timezone.utc)
+    try:
+        if value and value.isascii() and value.isdecimal():
+            if len(value) > 7:
+                return None
+            retry_at = now + timedelta(seconds=int(value))
+        else:
+            retry_at = parsedate_to_datetime(value)
+        if now < retry_at <= now + timedelta(days=31):
+            return retry_at
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+async def _cartesia_credits_exhausted(response):
+    body = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=MAX_CARTESIA_ERROR_BYTES):
+        if len(body) + len(chunk) > MAX_CARTESIA_ERROR_BYTES:
+            return False
+        body.extend(chunk)
+    try:
+        error = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    # Cartesia uses 402 for payment errors beyond the account's model credits.
+    return (isinstance(error, dict) and error.get("error_code") == "quota_exceeded"
+            and error.get("title") == "Model credits limit reached")
+
+
+async def _cartesia_registry_call(operation, *args, **kwargs):
+    try:
+        return await asyncio.to_thread(operation, *args, **kwargs)
+    except ValueError:
+        raise CartesiaUnavailable("Cartesia account service unavailable") from None
+
+
+async def synthesize_cartesia(text, settings, config, client, deadline, *, language="en"):
+    from . import provider_registry
+
+    accounts = None
+    dsn = settings.ai_provider_database_url
+    if settings.registry_ownership == "private":
+        accounts = await _cartesia_registry_call(provider_registry.list_cartesia_keys, dsn, settings.ai_provider_encryption_key)
+    if accounts is not None:
+        if config["url"] != CARTESIA_TTS_URL:
+            raise CartesiaUnavailable("Private Cartesia accounts require the official endpoint")
+        for account in accounts:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("TTS deadline exhausted")
+            if account.exhausted and not account.probe_due:
+                continue
+            probe = None
+            if account.exhausted:
+                probe = await _cartesia_registry_call(provider_registry.claim_cartesia_probe, dsn, account)
+                if probe is None:
+                    continue
+            try:
+                audio = await synthesize_wav(text, CartesiaProvider, {**config, "key": account.api_key},
+                                             client, deadline, language=language, pooled_cartesia=True)
+            except _CartesiaCreditsExhausted as error:
+                await _cartesia_registry_call(provider_registry.record_cartesia_exhaustion, dsn, account,
+                                              error.retry_at, probe=probe)
+                continue
+            if probe is not None:
+                try:
+                    await _cartesia_registry_call(provider_registry.restore_cartesia_key, dsn, account, probe=probe)
+                except CartesiaUnavailable:
+                    # The WAV is complete. Keep the existing lease and return the paid result.
+                    logger.warning("cartesia_account_restore_unavailable")
+            return audio
+        raise CartesiaUnavailable("No eligible Cartesia account")
+    if not config["key"]:
+        if settings.registry_ownership == "private":
+            raise CartesiaUnavailable("No eligible Cartesia account")
+        raise ValueError("TTS is not configured")
+    return await synthesize_wav(text, CartesiaProvider, config, client, deadline, language=language)
+
+
 class OpenAiCompatibleProvider:
     @staticmethod
     def configuration(settings):
@@ -153,19 +251,26 @@ async def synthesize(payload, settings, client, deadline):
     config = adapter.configuration(settings)
     if recipe is not None:
         config.update(model=recipe.model, voice=payload.voiceId, version=recipe.apiVersion)
-    if not settings.tts_enabled or not all(config[field] for field in ("key", "model", "voice")):
+    if not settings.tts_enabled or not all(config[field] for field in ("model", "voice")):
         raise ValueError("TTS is not configured")
-    audio = await synthesize_wav(payload.text, adapter, config, client, deadline)
+    if adapter is CartesiaProvider:
+        audio = await synthesize_cartesia(payload.text, settings, config, client, deadline)
+    else:
+        if not config["key"]:
+            raise ValueError("TTS is not configured")
+        audio = await synthesize_wav(payload.text, adapter, config, client, deadline)
     return {"contentType": "audio/wav", "size": len(audio), "audioBase64": base64.b64encode(audio).decode()}
 
 
-async def synthesize_wav(text, adapter, config, client, deadline, *, language="en") -> bytes:
+async def synthesize_wav(text, adapter, config, client, deadline, *, language="en", pooled_cartesia=False) -> bytes:
     body, headers = adapter.request(text, config["model"], config["voice"], config["version"], language)
     timeout = min(45, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError("TTS deadline exhausted")
-    async with client.stream("POST", config["url"], json=body, timeout=timeout,
+    async with client.stream("POST", config["url"], json=body, timeout=timeout, follow_redirects=False,
             headers={"Authorization": "Bearer " + config["key"], **headers}) as response:
+        if pooled_cartesia and response.status_code == 402 and await _cartesia_credits_exhausted(response):
+            raise _CartesiaCreditsExhausted(_credit_retry_at(response.headers.get("Retry-After")))
         response.raise_for_status()
         if response.headers.get("content-type", "").split(";")[0].lower() not in ("audio/wav", "audio/x-wav", "audio/wave"):
             raise ValueError("invalid audio content type")

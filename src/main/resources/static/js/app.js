@@ -34,7 +34,7 @@
             if (s0 === "register")             return { route: "register", params: {}, query: q };
             if (s0 === "reset-password" || s0 === "verify-email") return { route: s0, params: {}, query: q };
             if (s0 === "account" || s0 === "support") return { route: s0, params: {}, query: q };
-            if (s0 === "admin" && (s1 === "users" || s1 === "support" || s1 === "gemini")) return { route: `admin-${s1}`, params: {}, query: q };
+            if (s0 === "admin" && ["users", "support", "gemini", "cartesia"].includes(s1)) return { route: `admin-${s1}`, params: {}, query: q };
             if (s0 === "catalog") return { route: "catalog", params: {level: q.get("level") || "A1", page, sort: q.get("sort") || "", lesson: q.get("lesson") || "", start: q.get("start") || ""}, query: q };
             if (s0 === "listening")            return { route: "listening", params: { sessionId: s1 || null, page, level: q.get("level") || "", view: q.get("view") || "", edit: q.get("edit") || "" }, query: q };
             if (s0 === "conversation")         return { route: "conversation", params: { sessionId: s1 || null }, query: q };
@@ -73,6 +73,7 @@
                 case "admin-listening": return `/admin/listening?page=${encodeURIComponent(params.page || 1)}${params.edit ? `&edit=${encodeURIComponent(params.edit)}` : ""}`;
                 case "admin-support": return "/admin/support";
                 case "admin-gemini": return "/admin/gemini";
+                case "admin-cartesia": return "/admin/cartesia";
                 case "catalog": return `/catalog?level=${encodeURIComponent(params.level || "A1")}&page=${encodeURIComponent(params.page || 1)}${params.sort ? `&sort=${encodeURIComponent(params.sort)}` : ""}${params.lesson ? `&lesson=${encodeURIComponent(params.lesson)}` : ""}${params.start === "1" ? "&start=1" : ""}`;
                 case "conversation": return params.sessionId ? `/conversation/${encodeURIComponent(params.sessionId)}` : "/conversation";
                 case "scenario": return params.sessionId ? `/conversation/${encodeURIComponent(params.sessionId)}` : "/conversation";
@@ -822,6 +823,7 @@
             case "support":
             case "admin-users":
             case "admin-gemini":
+            case "admin-cartesia":
             case "admin-support": {
                 if (route.startsWith("admin-") && state.currentUser?.role !== "ADMIN") {
                     showToast("Tài khoản này không có quyền quản trị.", true);
@@ -833,6 +835,7 @@
                     && !(route === "account" && query?.has("orderCode"))) router.replace(route);
                 _showView(route);
                 if (route === "admin-gemini") await window.DictaLabGemini?.show();
+                else if (route === "admin-cartesia") await window.DictaLabCartesia?.show();
                 else await window.DictaLabAccount?.show(route);
                 return;
             }
@@ -1122,7 +1125,8 @@
             catalog: "catalog", practice: "practice", result: "result",
             history: "history", dashboard: "dashboard", listening: "listening", conversation: "conversation", vocabulary: "vocabulary", teacher: "teacher",
             room: "room", admin: "admin", account: "account", support: "support",
-            "admin-users": "admin-users", "admin-support": "admin-support", "admin-listening": "admin-listening", "admin-gemini": "admin-gemini", login: null, register: null
+            "admin-users": "admin-users", "admin-support": "admin-support", "admin-listening": "admin-listening",
+            "admin-gemini": "admin-gemini", "admin-cartesia": "admin-cartesia", login: null, register: null
         }[route] || "catalog";
 
         const target = document.querySelector(`#${viewId}-view`);
@@ -1138,9 +1142,11 @@
         if (document.body.dataset.route === "conversation" && viewId !== "conversation") window.DictaLabConversation?.leave();
         if (document.body.dataset.route === "vocabulary" && viewId !== "vocabulary") window.DictaLabVocabulary?.leave();
         if (document.body.dataset.route === "teacher" && viewId !== "teacher") window.DictaLabTeacher?.leave();
+        if (document.body.dataset.route === "admin-cartesia" && viewId !== "admin-cartesia") window.DictaLabCartesia?.leave();
         if (isAdminArea) {
             stopRecordedAudio();
-            const title = {admin: "Bài nghe", "admin-users": "Người dùng", "admin-support": "Yêu cầu hỗ trợ", "admin-listening": "Nghe hiểu", "admin-gemini": "Nguồn Gemini"}[viewId];
+            const title = {admin: "Bài nghe", "admin-users": "Người dùng", "admin-support": "Yêu cầu hỗ trợ", "admin-listening": "Nghe hiểu",
+                "admin-gemini": "Nguồn Gemini", "admin-cartesia": "Nguồn Cartesia"}[viewId];
             document.title = `${title} · Quản trị DictaLab`;
         }
         if (["listening", "admin-listening"].includes(document.body.dataset.route) && viewId !== document.body.dataset.route) window.DictaLabListening?.leave();
@@ -1377,6 +1383,7 @@
             "admin-listening": { route: "admin-listening", params: {edit: params.edit || "", page: params.page || 1} },
             "admin-support": { route: "admin-support", params: {} },
             "admin-gemini": { route: "admin-gemini", params: {} },
+            "admin-cartesia": { route: "admin-cartesia", params: {} },
             room:      { route: "room",       params: {} },
             admin:     { route: "admin",      params: {} },
             result:    { route: "result",     params: { sessionId: params.sessionId || state.session?.sessionId } },

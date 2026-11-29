@@ -17,6 +17,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 /**
@@ -273,7 +274,7 @@ class SpaRoutingTest {
     void adminCanLoadSeparateDocumentAndAccountRoutes() throws Exception {
         mockMvc.perform(get("/admin").with(user(DictaLabPrincipal.from(adminUser))))
                 .andExpect(redirectedUrl("/admin/lessons"));
-        for (String path : new String[]{"/admin/users", "/admin/support", "/admin/listening", "/admin/gemini"}) {
+        for (String path : new String[]{"/admin/users", "/admin/support", "/admin/listening", "/admin/gemini", "/admin/cartesia"}) {
             mockMvc.perform(get(path).with(user(DictaLabPrincipal.from(adminUser))))
                     .andExpect(status().isOk()).andExpect(forwardedUrl("/admin.html"));
         }
@@ -299,6 +300,28 @@ class SpaRoutingTest {
                 .with(user(DictaLabPrincipal.from(adminUser))))
                 .andExpect(status().isForbidden());
         mockMvc.perform(get("/api/admin/gemini").with(user(DictaLabPrincipal.from(adminUser))))
+                .andExpect(status().isServiceUnavailable()).andExpect(header().string("Cache-Control", "no-store"));
+    }
+
+    @Test
+    void cartesiaManagementRequiresAdminAndCsrf() throws Exception {
+        String path = "/api/admin/cartesia";
+        var regular = user(DictaLabPrincipal.from(user));
+        var administrator = user(DictaLabPrincipal.from(adminUser));
+        mockMvc.perform(get(path)).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/admin/cartesia").with(regular))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get(path).with(regular))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(put(path + "/source-a").with(regular).with(csrf())
+                .contentType("application/json").content("{}")).andExpect(status().isForbidden());
+        mockMvc.perform(post(path + "/source-a").with(administrator)
+                .contentType("application/json").content("{}")).andExpect(status().isForbidden());
+        mockMvc.perform(put(path + "/source-a").with(administrator)
+                .contentType("application/json").content("{}")).andExpect(status().isForbidden());
+        mockMvc.perform(post(path + "/source-a/restore").with(administrator)
+                .contentType("application/json").content("{\"revision\":0}")).andExpect(status().isForbidden());
+        mockMvc.perform(get(path).with(administrator))
                 .andExpect(status().isServiceUnavailable()).andExpect(header().string("Cache-Control", "no-store"));
     }
 

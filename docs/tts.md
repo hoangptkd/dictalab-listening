@@ -23,6 +23,37 @@ Existing `dictalab.conversation.cartesia-*` property overrides are compatibility
 aliases; new Core configuration can use `dictalab.tts.cartesia.*` directly.
 Cartesia no longer depends on `dictalab.conversation.enabled`.
 
+### Managed Cartesia accounts
+
+In a private AI registry installation, open **/admin/cartesia** as an administrator
+to add a credential, change priority or pause an account. Lower priority numbers
+are tried first, with account ID as the tie-breaker. The screen shows masked keys
+and the next eligible retry for accounts that exhausted their credits.
+
+Teacher speech (including Free Conversation), queued speech and scenario audio
+use the same registry. Set `DICTALAB_TTS_CARTESIA_MANAGED=true` in Core to route
+older direct Cartesia callers through the same authenticated AI API. Keep the AI
+API and worker on the same private database and encryption key. Model, language,
+voice ID and the two-character scenario recipe stay fixed across account changes.
+
+Cartesia's explicit HTTP 402 model-credit exhaustion advances the same request
+to the next enabled account. An exhausted account becomes eligible for one
+recovery request after a valid Retry-After or, by default, after 24 hours. The
+next real synthesis tests it in priority order. Successful synthesis restores
+it for subsequent requests. This works with different monthly renewal dates
+without scheduling a billable background sample. An uncertain response or a
+generic payment error stops the request. If all accounts are exhausted, audio
+is unavailable until an account recovers or an administrator adds another.
+
+Before first activation, back up the **private AI PostgreSQL database** and retain
+its encryption key separately. As the registry owner, run
+`python tools/ai-eval/provider_accounts.py init-cartesia --env-file OWNER_ENV --runtime-env AI_ENV --manager-env AI_ENV --seed-env AI_ENV`
+to move an existing legacy key into the ordered pool. Alternatively use
+`--seed-stdin` with an ordered JSON array of objects containing `id`, `name`,
+and `apiKey`, supplied through protected stdin. Once initialized the pool is the
+source of truth, including when every account is disabled. A full database
+backup includes encrypted credentials, eligibility state and admin audit rows.
+
 For the alternate adapter configure:
 
 | Setting | Meaning |

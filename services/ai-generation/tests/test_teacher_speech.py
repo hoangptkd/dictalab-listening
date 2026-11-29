@@ -4,13 +4,14 @@ import base64
 import io
 import json
 import wave
+from dataclasses import replace
 from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main, teacher_speech
+from app import main, provider_registry, teacher_speech
 from app.config import GEMINI_COMPLETIONS_URL, GeminiSource, Settings
 from app.gemini_pool import quota_store
 
@@ -19,6 +20,7 @@ HEADERS = {"X-Service-Token": TOKEN}
 WAV_HEADERS = {**HEADERS, "Content-Type": "audio/wav"}
 STT = "/v1/teacher/speech-to-text"
 TTS = "/v1/teacher/text-to-speech"
+CARTESIA_WAV = "/v1/tts/cartesia/wav"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
@@ -233,6 +235,73 @@ def test_ephemeral_tts_rejects_invalid_provider_wav(speech_api):
     assert response.headers["Cache-Control"] == "private, no-store"
 
 
+@pytest.mark.parametrize("migrated", [False, True])
+def test_cartesia_429_does_not_fail_over_and_cooldown_is_shared(speech_api, monkeypatch, migrated):
+    client, provider, settings = speech_api
+    settings.registry_ownership = "private"
+    settings.ai_provider_config_source = "database"
+    keys = tuple(provider_registry.CartesiaKey(name, "private-" + name, uuid4(), False, False)
+                 for name in ("first", "second"))
+    monkeypatch.setattr(provider_registry, "list_cartesia_keys", lambda *_: keys if migrated else None)
+    hits = []
+
+    def respond(request):
+        hits.append(request.headers["Authorization"])
+        return httpx.Response(429, headers={"Retry-After": "8"})
+
+    provider(respond)
+    first = client.post(TTS, json={"text": "At nine.", "language": "en"}, headers=HEADERS)
+    assert first.status_code == 429 and first.headers["Retry-After"] == "8"
+    for route, payload in ((TTS, {"text": "At nine.", "language": "en"}), (CARTESIA_WAV, {"text": "At nine."})):
+        blocked = client.post(route, json=payload, headers=HEADERS)
+        assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) > 0
+    assert hits == ["Bearer private-first" if migrated else "Bearer tts-test-key"]
+
+
+def test_generic_cartesia_endpoint_shares_teacher_key_state_and_works_without_teacher(speech_api, monkeypatch):
+    client, provider, settings = speech_api
+    settings.registry_ownership = "private"
+    settings.ai_provider_config_source = "database"
+    settings.cartesia_api_key = ""
+    keys = [provider_registry.CartesiaKey(name, "private-" + name, uuid4(), False, False)
+            for name in ("first", "second")]
+    calls = []
+    output = wav_bytes(rate=24000)
+
+    def record(_, key, retry_at, *, probe):
+        keys[keys.index(key)] = replace(key, exhausted=True)
+
+    def respond(req):
+        calls.append((req.headers["Authorization"], json.loads(req.content)))
+        if calls[-1][0] == "Bearer private-first":
+            return httpx.Response(402, json={"error_code": "quota_exceeded", "title": "Model credits limit reached"})
+        return httpx.Response(200, headers={"Content-Type": "audio/wav"}, content=output)
+
+    monkeypatch.setattr(provider_registry, "list_cartesia_keys", lambda *_: tuple(keys))
+    monkeypatch.setattr(provider_registry, "record_cartesia_exhaustion", record)
+    provider(respond)
+    result = client.post(TTS, json={"text": "At nine.", "language": "vi"}, headers=HEADERS)
+    assert result.status_code == 200 and result.content == output
+    assert calls[0][1] == calls[1][1]
+    assert calls[0][1]["voice"]["id"] == teacher_speech.TEACHER_VI_VOICE
+    assert calls[0][1]["language"] == "vi-VN"
+
+    settings.teacher_speech_enabled = False
+    assert client.post(CARTESIA_WAV, json={"text": "At nine."}).status_code == 401
+    assert client.post(CARTESIA_WAV, json={"text": "At nine.", "voice": "skip-default"}, headers=HEADERS).status_code == 400
+    result = client.post(CARTESIA_WAV, json={"text": "At nine."}, headers=HEADERS)
+    assert result.status_code == 200 and result.content == output
+    assert result.headers["Cache-Control"] == "private, no-store"
+    assert [call[0] for call in calls] == ["Bearer private-first", "Bearer private-second", "Bearer private-second"]
+    assert calls[-1][1]["voice"]["id"] == settings.cartesia_voice
+    assert calls[-1][1]["model_id"] == settings.cartesia_model
+
+    keys.clear()
+    result = client.post(CARTESIA_WAV, json={"text": "At nine."}, headers=HEADERS)
+    assert result.status_code == 503 and result.headers["Cache-Control"] == "private, no-store"
+    assert len(calls) == 3
+
+
 def test_voice_requires_explicit_opt_in_and_existing_official_gemini_access():
     assert not Settings().teacher_speech_enabled
     with pytest.raises(ValueError, match="Teacher transcription requires"):
@@ -244,3 +313,10 @@ def test_voice_requires_explicit_opt_in_and_existing_official_gemini_access():
         Settings(service_token=TOKEN, teacher_speech_enabled=True, cartesia_api_key="tts-test-key",
                  gemini_quota_enabled=True, gemini_quota_backend="memory",
                  gemini_providers=[gemini_source("unsafe", url="https://example.com/chat/completions")])
+
+
+def test_private_teacher_can_start_with_keys_managed_instead_of_legacy_environment(monkeypatch):
+    monkeypatch.setattr(provider_registry, "load_registry", lambda *_, **__: ({}, [gemini_source("speech")]))
+    settings = Settings(service_token=TOKEN, teacher_speech_enabled=True, registry_ownership="private",
+                        ai_provider_config_source="database", cartesia_api_key="")
+    assert settings.teacher_speech_enabled and not settings.cartesia_api_key

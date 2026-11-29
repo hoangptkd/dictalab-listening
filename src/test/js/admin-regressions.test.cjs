@@ -85,6 +85,7 @@ test('every admin menu route uses the URL router when clicked', async () => {
         document: {querySelector() { throw Error('Menu route bypassed the URL router'); }}
     });
     assert.ok(routes.includes('admin-gemini'));
+    assert.ok(routes.includes('admin-cartesia'));
     for (const route of routes) {
         await navigate(route);
         assert.equal(calls.at(-1).route, route);

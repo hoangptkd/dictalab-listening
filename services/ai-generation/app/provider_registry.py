@@ -1,14 +1,23 @@
 """PostgreSQL account registry. Never log rows, DSNs, encryption keys or plaintext keys."""
 import base64
+import hmac
 import os
 import re
+from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.rows import dict_row
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 PLATFORMS = ("gemini", "deepseek", "openai_compatible")
+
+
+def registry_target(dsn):
+    uri = urlsplit(dsn)
+    host = "loopback" if uri.hostname in ("localhost", "127.0.0.1", "::1") else uri.hostname
+    return host, uri.port or 5432, uri.path
 
 
 def connect(dsn, *, readonly=True):
@@ -132,3 +141,68 @@ def save_source(db, master, source):
         rpd_limit=EXCLUDED.rpd_limit,enabled=EXCLUDED.enabled,priority=EXCLUDED.priority,updated_at=CURRENT_TIMESTAMP""",
         (source.id, source.platform, source.project_id, source.model, source.url, encrypted, source.rpm_limit,
          source.operating_rpm, source.tpm_limit, source.rpd_limit, source.enabled, source.priority))
+
+
+@dataclass(frozen=True)
+class CartesiaKey:
+    id: str
+    api_key: str = field(repr=False)
+    version: UUID
+    exhausted: bool
+    probe_due: bool
+
+
+def cartesia_key_identity(key_id):
+    return dict(id=key_id, platform="cartesia", account_id="tts-key", model="tts", endpoint="api.cartesia.ai")
+
+
+def encode_cartesia_key(master, key_id, api_key):
+    if not re.fullmatch(r"[!-~]{1,512}", api_key):
+        raise ValueError("Invalid Cartesia key")
+    ciphertext = encrypt_key(master, cartesia_key_identity(key_id), api_key)
+    fingerprint = hmac.digest(base64.b64decode(master), b"dictalab-cartesia-key:v1\0" + api_key.encode(), "sha256")
+    return ciphertext, fingerprint
+
+
+def list_cartesia_keys(dsn, master):
+    """None denotes a pre-migration registry. A migrated empty pool is authoritative."""
+    try:
+        with connect(dsn) as db:
+            if not db.execute("SELECT to_regclass('public.ai_cartesia_keys') AS name").fetchone()["name"]:
+                return None
+            rows = db.execute("""SELECT id, version, api_key_ciphertext, exhausted_at IS NOT NULL AS exhausted,
+                COALESCE(retry_at <= statement_timestamp()
+                    AND (probe_until IS NULL OR probe_until <= statement_timestamp()), FALSE) AS probe_due
+                FROM public.ai_cartesia_keys WHERE enabled ORDER BY priority, id""").fetchall()
+        return tuple(CartesiaKey(row["id"], decrypt_key(master, cartesia_key_identity(row["id"]) | row),
+            row["version"], row["exhausted"], row["probe_due"]) for row in rows)
+    except Exception:
+        raise ValueError("Cartesia registry unavailable or invalid") from None
+
+
+def claim_cartesia_probe(dsn, key):
+    lease = uuid4()
+    try:
+        with connect(dsn, readonly=False) as db:
+            accepted = db.execute("SELECT public.ai_cartesia_claim_probe(%s, %s, %s) AS accepted",
+                (key.id, key.version, lease)).fetchone()["accepted"]
+        return lease if accepted else None
+    except Exception:
+        raise ValueError("Cartesia registry unavailable or invalid") from None
+
+
+def _record_cartesia_result(dsn, key, probe, retry_at, recovered):
+    try:
+        with connect(dsn, readonly=False) as db:
+            db.execute("SELECT public.ai_cartesia_record_result(%s, %s, %s, %s, %s)",
+                (key.id, key.version, probe, retry_at, recovered))
+    except Exception:
+        raise ValueError("Cartesia registry unavailable or invalid") from None
+
+
+def record_cartesia_exhaustion(dsn, key, retry_at=None, *, probe=None):
+    _record_cartesia_result(dsn, key, probe, retry_at, False)
+
+
+def restore_cartesia_key(dsn, key, *, probe):
+    _record_cartesia_result(dsn, key, probe, None, True)

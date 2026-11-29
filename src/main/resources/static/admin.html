@@ -29,6 +29,7 @@
             <a class="nav-link" href="/admin/training">Training Studio</a>
             <a class="nav-link" href="/admin/ai-evaluation">AI Evaluation Studio</a>
             <a class="nav-link" href="/admin/gemini" data-route="admin-gemini">Nguồn Gemini</a>
+            <a class="nav-link" href="/admin/cartesia" data-route="admin-cartesia">Nguồn Cartesia</a>
         </nav>
         <a class="admin-return" href="/catalog">← Về trang học tập</a>
     </aside>
@@ -52,6 +53,13 @@
             <div class="lesson-browser account-page"><p class="section-index">Cấu hình AI</p>
                 <h1 id="admin-gemini-heading">Nguồn Gemini.</h1>
                 <div id="admin-gemini-content" aria-live="polite"></div>
+            </div>
+        </section>
+        <section id="admin-cartesia-view" class="view" hidden aria-labelledby="admin-cartesia-heading">
+            <div class="lesson-browser account-page">
+                <p class="section-index">Cấu hình AI</p>
+                <h1 id="admin-cartesia-heading">Nguồn Cartesia.</h1>
+                <div id="admin-cartesia-content"></div>
             </div>
         </section>
         <section id="admin-listening-view" class="view" hidden aria-labelledby="admin-listening-heading">
@@ -236,5 +244,6 @@
 <script src="/js/listening.js" defer></script>
 <script src="/js/account.js" defer></script>
 <script src="/js/gemini-admin.js" defer></script>
+<script src="/js/cartesia-admin.js" defer></script>
 </body>
 </html>

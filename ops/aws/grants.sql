@@ -21,6 +21,18 @@ SET LOCAL ROLE dictalab_ai_owner;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, dictalab_ai_runtime, dictalab_ai_backup;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, dictalab_ai_runtime, dictalab_ai_backup;
 GRANT SELECT ON ai_provider_pools, ai_provider_accounts, ai_registry_schema TO dictalab_ai_runtime;
+DO $cartesia$
+BEGIN
+    IF to_regclass('public.ai_cartesia_keys') IS NOT NULL THEN
+        GRANT SELECT ON public.ai_cartesia_keys TO dictalab_ai_runtime;
+        REVOKE ALL ON FUNCTION public.ai_cartesia_claim_probe(TEXT, UUID, UUID),
+            public.ai_cartesia_record_result(TEXT, UUID, UUID, TIMESTAMPTZ, BOOLEAN)
+            FROM PUBLIC, dictalab_ai_backup, dictalab_ai_runtime;
+        GRANT EXECUTE ON FUNCTION public.ai_cartesia_claim_probe(TEXT, UUID, UUID),
+            public.ai_cartesia_record_result(TEXT, UUID, UUID, TIMESTAMPTZ, BOOLEAN) TO dictalab_ai_runtime;
+    END IF;
+END;
+$cartesia$;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO dictalab_ai_backup;
 GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO dictalab_ai_backup;
 ALTER DEFAULT PRIVILEGES FOR ROLE dictalab_ai_owner IN SCHEMA public GRANT SELECT ON TABLES TO dictalab_ai_backup;

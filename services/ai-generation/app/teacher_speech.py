@@ -1,4 +1,4 @@
-"""Private Voice Teacher transport. Request and response bodies stay in memory."""
+"""Private speech endpoints. Request and response bodies stay in memory."""
 
 import asyncio
 import base64
@@ -19,9 +19,10 @@ from .model_gateway import ModelGateway
 from .observability import suspend_tracing
 from .providers.base import ProviderError, ProviderHttpError
 from .redaction import redact_string
-from .tts import CartesiaProvider, synthesize_wav
+from .tts import CartesiaProvider, CartesiaUnavailable, synthesize_cartesia
 
 router = APIRouter(prefix="/v1/teacher")
+cartesia_router = APIRouter(prefix="/v1/tts/cartesia")
 NO_STORE = {"Cache-Control": "private, no-store"}
 MAX_RECORDING_BYTES = 2_000_000
 MAX_PCM_BYTES = 16_000 * 60 * 2
@@ -54,8 +55,11 @@ TRANSCRIPTION_INSTRUCTION = (
 _cooldown_until: dict[str, float] = {}
 
 
-class TeacherSpeech(StrictModel):
+class SpeechText(StrictModel):
     text: str = Field(min_length=1, max_length=1200)
+
+
+class TeacherSpeech(SpeechText):
     language: Literal["en", "vi"]
     voice: str | None = None
 
@@ -65,31 +69,31 @@ def speech_error(status, reason, retry_after=None):
     return HTTPException(status, reason, headers=headers)
 
 
-def authorize(request):
+def authorize(request, *, teacher=True):
     from .main import _authorized, settings
     if not settings.service_token or not _authorized(request.headers.get("X-Service-Token")):
         raise speech_error(401, "invalid service token")
-    if not settings.teacher_speech_enabled:
+    if teacher and not settings.teacher_speech_enabled:
         raise speech_error(503, "Teacher speech is disabled")
     return settings
 
 
-async def read_body(request, media_type, limit):
+async def read_body(request, media_type, limit, scope="Teacher speech"):
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != media_type:
-        raise speech_error(415, "unsupported Teacher speech content type")
+        raise speech_error(415, f"unsupported {scope} content type")
     body = bytearray()
     try:
         async for chunk in request.stream():
             if len(body) + len(chunk) > limit:
-                raise speech_error(413, "Teacher speech input exceeds limit")
+                raise speech_error(413, f"{scope} input exceeds limit")
             body.extend(chunk)
     except ClientDisconnect:
-        raise speech_error(400, "Teacher speech input incomplete") from None
+        raise speech_error(400, f"{scope} input incomplete") from None
     return bytes(body)
 
 
 @asynccontextmanager
-async def speech_provider(provider):
+async def speech_provider(provider, scope="Teacher speech"):
     from .main import semaphore
     deadline = time.monotonic() + SPEECH_TIMEOUT_SECONDS
     acquired = False
@@ -100,13 +104,15 @@ async def speech_provider(provider):
                 acquired = True
             remaining = _cooldown_until.get(provider, 0) - time.monotonic()
             if remaining > 0:
-                raise speech_error(429, "Teacher speech provider on cooldown", int(remaining) + 1)
+                raise speech_error(429, f"{scope} provider on cooldown", int(remaining) + 1)
             async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
                 yield client, deadline
     except (TimeoutError, httpx.TimeoutException):
-        raise speech_error(504, "Teacher speech provider timed out") from None
+        raise speech_error(504, f"{scope} provider timed out") from None
     except QuotaUnavailable as error:
-        raise speech_error(429, "Teacher speech provider on cooldown", error.retry_after) from None
+        raise speech_error(429, f"{scope} provider on cooldown", error.retry_after) from None
+    except CartesiaUnavailable:
+        raise speech_error(503, f"{scope} provider unavailable") from None
     except (httpx.HTTPStatusError, ProviderHttpError) as error:
         status, retry = ((error.status, error.retry_after) if isinstance(error, ProviderHttpError) else
                          (error.response.status_code, error.response.headers.get("Retry-After")))
@@ -114,10 +120,10 @@ async def speech_provider(provider):
             delay = retry_seconds(retry)
             if provider is not None:
                 _cooldown_until[provider] = max(_cooldown_until.get(provider, 0), time.monotonic() + delay)
-            raise speech_error(429, "Teacher speech provider quota exhausted", delay) from None
-        raise speech_error(502, "Teacher speech provider rejected the request") from None
+            raise speech_error(429, f"{scope} provider quota exhausted", delay) from None
+        raise speech_error(502, f"{scope} provider rejected the request") from None
     except (ProviderError, httpx.HTTPError, ValueError, RecursionError):
-        raise speech_error(502, "invalid or unavailable Teacher speech provider response") from None
+        raise speech_error(502, f"invalid or unavailable {scope} provider response") from None
     finally:
         if acquired:
             semaphore.release()
@@ -162,16 +168,21 @@ async def speech_to_text(request: Request):
     return JSONResponse({"text": text}, headers=NO_STORE)
 
 
+async def read_speech_text(request, model, scope):
+    body = await read_body(request, "application/json", MAX_TTS_BODY, scope)
+    try:
+        payload = model.model_validate_json(body)
+    except ValidationError:
+        raise speech_error(400, f"invalid {scope} text") from None
+    if not payload.text.strip() or "[REDACTED]" in payload.text or redact_string(payload.text) != payload.text:
+        raise speech_error(400, f"invalid {scope} text")
+    return payload
+
+
 @router.post("/text-to-speech")
 async def text_to_speech(request: Request):
     settings = authorize(request)
-    body = await read_body(request, "application/json", MAX_TTS_BODY)
-    try:
-        payload = TeacherSpeech.model_validate_json(body)
-    except ValidationError:
-        raise speech_error(400, "invalid Teacher speech text") from None
-    if not payload.text.strip() or "[REDACTED]" in payload.text or redact_string(payload.text) != payload.text:
-        raise speech_error(400, "invalid Teacher speech text")
+    payload = await read_speech_text(request, TeacherSpeech, "Teacher speech")
     if payload.voice is not None and payload.voice not in TEACHER_EN_VOICES:
         raise speech_error(400, "invalid Teacher speech voice")
     config = CartesiaProvider.configuration(settings)
@@ -182,5 +193,18 @@ async def text_to_speech(request: Request):
     elif payload.voice is not None:
         config["voice"] = TEACHER_EN_VOICES[payload.voice]
     async with speech_provider("tts") as (client, deadline):
-        audio = await synthesize_wav(payload.text, CartesiaProvider, config, client, deadline, language=locale)
+        audio = await synthesize_cartesia(payload.text, settings, config, client, deadline, language=locale)
+    return Response(content=audio, media_type="audio/wav", headers=NO_STORE)
+
+
+@cartesia_router.post("/wav")
+async def cartesia_wav(request: Request):
+    settings = authorize(request, teacher=False)
+    config = CartesiaProvider.configuration(settings)
+    if (not settings.tts_enabled or settings.tts_provider != "cartesia" or not config["model"] or not config["voice"]
+            or (settings.registry_ownership != "private" and not config["key"])):
+        raise speech_error(503, "Cartesia TTS is disabled or unavailable")
+    payload = await read_speech_text(request, SpeechText, "TTS")
+    async with speech_provider("tts", "TTS") as (client, deadline):
+        audio = await synthesize_cartesia(payload.text, settings, config, client, deadline)
     return Response(content=audio, media_type="audio/wav", headers=NO_STORE)

@@ -190,16 +190,45 @@ def import_env(path, payload, config=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=("import-env","upsert","list","probe","init-private","init-management","copy-registry"))
+    parser.add_argument("command",choices=("import-env","upsert","list","probe","init-private","init-management","init-cartesia","copy-registry"))
     parser.add_argument("--env-file",type=Path)
     parser.add_argument("--platform",choices=("gemini","deepseek","openai_compatible"),default="gemini")
     parser.add_argument("--generate",action="store_true",help="Probe only: send at most one bounded paid generation; never retry")
     parser.add_argument("--target-env",type=Path,help="Copy only: explicit protected management config for the private target")
+    parser.add_argument("--runtime-env", type=Path, help="Cartesia only: protected AI runtime config")
+    parser.add_argument("--manager-env", type=Path, help="Cartesia only: protected AI management config")
+    seed = parser.add_mutually_exclusive_group()
+    seed.add_argument("--seed-env", type=Path, help="Cartesia only: first-install legacy API key from a protected file")
+    seed.add_argument("--seed-stdin", action="store_true", help="Cartesia only: first-install ordered key JSON from stdin")
     args = parser.parse_args()
     try:
         # An explicit file always wins over ambient credentials, including for later upserts/probes.
         path = args.env_file or ROOT/".env"
-        config = dict(dotenv_values(path, interpolate=False)) if args.env_file or args.command in ("init-private", "init-management", "copy-registry") else environment(path)
+        config = dict(dotenv_values(path, interpolate=False)) if args.env_file or args.command in ("init-private", "init-management", "init-cartesia", "copy-registry") else environment(path)
+        if args.command == "init-cartesia":
+            from app.registry_migration import initialize_cartesia
+            if not args.env_file or not args.runtime_env:
+                raise ValueError("Explicit owner and runtime env files required")
+            runtime = dotenv_values(args.runtime_env, interpolate=False)
+            master = config["AI_PROVIDER_ENCRYPTION_KEY"]
+            if (runtime.get("AI_PROVIDER_CONFIG_SOURCE") != "database"
+                    or runtime.get("DICTALAB_AI_REGISTRY_OWNERSHIP") != "private"
+                    or runtime.get("AI_PROVIDER_ENCRYPTION_KEY") != master):
+                raise ValueError("Cartesia runtime must use the same private registry and encryption key")
+            manager_dsn = dotenv_values(args.manager_env, interpolate=False)["AI_PROVIDER_ADMIN_DATABASE_URL"] if args.manager_env else None
+            seeds = []
+            if args.seed_stdin:
+                seeds = json.load(sys.stdin)
+                if not isinstance(seeds, list) or not seeds or not all(isinstance(item, dict) for item in seeds):
+                    raise ValueError("Cartesia seed requires an ordered array of keys")
+            elif args.seed_env:
+                legacy = dotenv_values(args.seed_env, interpolate=False)
+                secret = legacy.get("DICTALAB_AI_CARTESIA_API_KEY") or legacy["CARTESIA_API_KEY"]
+                seeds = [{"id": "legacy-primary", "name": "Primary Cartesia", "apiKey": secret}]
+            _, count = initialize_cartesia(config["AI_PROVIDER_DATABASE_URL"], runtime["AI_PROVIDER_DATABASE_URL"],
+                manager_dsn, master=master, seed_keys=seeds)
+            print(f"Cartesia registry schema and role grants verified. Keys imported: {count}.")
+            return
         if args.command == "init-management":
             from app.provider_admin import initialize_management
             initialize_management(config["AI_PROVIDER_DATABASE_URL"])

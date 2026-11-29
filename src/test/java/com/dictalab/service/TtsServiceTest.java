@@ -64,6 +64,30 @@ class TtsServiceTest {
         assertThat(version).isEqualTo("2026-08-14");
     }
 
+    @Test void managedCartesiaUsesPrivateTransportEvenWithoutACoreProviderKey() {
+        var remote = new AiPlatformClient(json, new com.dictalab.config.AiPlatformProperties(
+                "http://127.0.0.1:" + server.getAddress().getPort(), "t".repeat(40), "gemini", 5,
+                "legacy", "legacy", "legacy", java.util.Set.of()), new SimpleMeterRegistry());
+        server.createContext("/v1/tts/cartesia/wav", exchange -> {
+            calls.incrementAndGet();
+            assertThat(exchange.getRequestHeaders().getFirst("X-Service-Token")).isEqualTo("t".repeat(40));
+            assertThat(exchange.getRequestHeaders().getFirst("Authorization")).isNull();
+            input = json.readTree(exchange.getRequestBody().readAllBytes());
+            exchange.getResponseHeaders().set("Content-Type", "audio/wav");
+            exchange.sendResponseHeaders(status, audio.length);
+            try (var output = exchange.getResponseBody()) { output.write(audio); }
+        });
+        try {
+            var adapter = new CartesiaClient(new TtsProperties(true, "cartesia", null, null), null, remote, true);
+            assertThat(adapter.enabled()).isTrue();
+            assertThat(adapter.synthesize("Hello")).isEqualTo(audio);
+            assertThat(input).isEqualTo(json.valueToTree(java.util.Map.of("text", "Hello")));
+            status = 503;
+            assertThatThrownBy(() -> adapter.synthesize("Hello")).isInstanceOf(IllegalStateException.class);
+            assertThat(calls.get()).isEqualTo(2);
+        } finally { remote.stopShadows(); }
+    }
+
     @Test void selectingAnotherProviderChangesOnlyTheAdapter() {
         assertThat(service(config("openai_compatible", true)).synthesize("At nine.")).isEqualTo(audio);
         assertThat(input.path("input").asText()).isEqualTo("At nine.");

@@ -1,20 +1,21 @@
-"""Internal Gemini management. Responses and audits never contain provider secrets."""
+"""Internal provider management. Responses and audits never contain provider secrets."""
 import asyncio
 import json
 import logging
 import re
 import secrets
 from pathlib import Path
-from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import GeminiSource
-from .provider_registry import connect, decrypt_key, save_source
+from .provider_registry import connect, decrypt_key, encode_cartesia_key, registry_target, save_source
 
 router = APIRouter(prefix="/v1/admin/gemini")
+cartesia_router = APIRouter(prefix="/v1/admin/cartesia")
 log = logging.getLogger("dictalab.provider_admin")
 
 
@@ -42,21 +43,18 @@ class PoolEdit(BaseModel):
     enabled: bool
 
 
-def authorize(token, actor):
+def authorize(token, actor, *, feature="Gemini"):
     from .main import settings
     if (not re.fullmatch(r"[!-~]{32,256}", settings.provider_admin_token)
             or not secrets.compare_digest((token or "").encode(), settings.provider_admin_token.encode())):
         raise HTTPException(401, "invalid management token")
     if not actor or not re.fullmatch(r"[0-9]{1,19}", actor) or not 0 < int(actor) < 2**63:
         raise HTTPException(400, "invalid admin identity")
-    if settings.ai_provider_config_source != "database" or not settings.provider_admin_database_url:
-        raise HTTPException(503, "Gemini management is not configured")
-    def target(dsn):
-        uri = urlsplit(dsn)
-        host = "loopback" if uri.hostname in ("localhost", "127.0.0.1", "::1") else uri.hostname
-        return host, uri.port or 5432, uri.path
+    if (settings.ai_provider_config_source != "database" or not settings.provider_admin_database_url
+            or (feature == "Cartesia" and settings.registry_ownership != "private")):
+        raise HTTPException(503, f"{feature} management is not configured")
     try:
-        same_database = target(settings.provider_admin_database_url) == target(settings.ai_provider_database_url)
+        same_database = registry_target(settings.provider_admin_database_url) == registry_target(settings.ai_provider_database_url)
     except ValueError:
         same_database = False
     if not same_database:
@@ -343,3 +341,130 @@ async def probe_source(source_id: str, x_provider_admin_token: str | None = Head
         raise
     except Exception:
         raise HTTPException(503, "Gemini connection check failed") from None
+
+
+class CartesiaRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    revision: int = Field(ge=0, le=9223372036854775807)
+
+
+class CartesiaKeyEdit(CartesiaRevision):
+    name: str = Field(min_length=1, max_length=120)
+    apiKey: str | None = Field(default=None, repr=False, pattern=r"^[!-~]{1,512}$")
+    priority: int = Field(ge=0, le=2147483647)
+    enabled: bool
+
+
+def cartesia_snapshot(settings):
+    with connect(settings.provider_admin_database_url) as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        revision = db.execute("SELECT revision FROM public.ai_cartesia_management WHERE singleton=1").fetchone()["revision"]
+        rows = db.execute("""SELECT id, name, priority, enabled, exhausted_at, retry_at,
+            CASE WHEN NOT enabled THEN 'disabled' WHEN exhausted_at IS NULL THEN 'enabled'
+                 WHEN probe_until > statement_timestamp() THEN 'probing'
+                 WHEN retry_at <= statement_timestamp() THEN 'retry_due' ELSE 'exhausted' END AS status
+            FROM public.ai_cartesia_keys ORDER BY priority, id""").fetchall()
+    for row in rows:
+        row["key_mask"] = "••••••••"
+    return {"revision": revision, "keys": rows}
+
+
+def cartesia_edit(settings, actor, key_id, revision, action, edit=None):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key_id):
+        raise HTTPException(400, "invalid Cartesia key ID")
+    with connect(settings.provider_admin_database_url, readonly=False) as db:
+        current = db.execute("SELECT revision FROM public.ai_cartesia_management WHERE singleton=1 FOR UPDATE").fetchone()["revision"]
+        if current != revision:
+            raise HTTPException(409, "Configuration changed; reload before saving")
+        previous = db.execute("""SELECT id, name, priority, enabled, exhausted_at FROM public.ai_cartesia_keys
+            WHERE id=%s FOR UPDATE""", (key_id,)).fetchone()
+        if action == "created" and previous:
+            raise HTTPException(409, "Cartesia key ID already exists")
+        if action != "created" and not previous:
+            raise HTTPException(404, "Cartesia key no longer exists")
+
+        changes = {}
+        if edit:
+            if not edit.name.strip():
+                raise HTTPException(400, "Cartesia key name must not be blank")
+            if not previous and not edit.apiKey:
+                raise HTTPException(400, "API key is required")
+            fields = dict(name=edit.name.strip(), priority=edit.priority, enabled=edit.enabled)
+            changes = {name: {"before": previous[name] if previous else None, "after": value}
+                for name, value in fields.items() if not previous or previous[name] != value}
+            if edit.apiKey:
+                ciphertext, fingerprint = encode_cartesia_key(settings.ai_provider_encryption_key, key_id, edit.apiKey)
+                duplicate = db.execute("SELECT id FROM public.ai_cartesia_keys WHERE api_key_fingerprint=%s",
+                    (fingerprint,)).fetchone()
+                if duplicate and duplicate["id"] != key_id:
+                    raise HTTPException(409, "Cartesia key is already registered")
+                if not duplicate:
+                    db.execute("""INSERT INTO public.ai_cartesia_keys(id, name, priority, enabled, api_key_ciphertext,
+                        api_key_fingerprint, version) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name, priority=EXCLUDED.priority,
+                        enabled=EXCLUDED.enabled, api_key_ciphertext=EXCLUDED.api_key_ciphertext,
+                        api_key_fingerprint=EXCLUDED.api_key_fingerprint, version=EXCLUDED.version,
+                        exhausted_at=NULL, retry_at=NULL, probe_token=NULL, probe_until=NULL""",
+                        (key_id, *fields.values(), ciphertext, fingerprint, uuid4()))
+                    changes["apiKey"] = "replaced" if previous else "added"
+            if "apiKey" not in changes:
+                db.execute("UPDATE public.ai_cartesia_keys SET name=%s, priority=%s, enabled=%s WHERE id=%s",
+                    (*fields.values(), key_id))
+        elif action == "restored":
+            if not previous["enabled"] or not previous["exhausted_at"]:
+                raise HTTPException(409, "Only an enabled, exhausted key can be restored")
+            db.execute("""UPDATE public.ai_cartesia_keys SET version=%s, exhausted_at=NULL, retry_at=NULL,
+                probe_token=NULL, probe_until=NULL WHERE id=%s""", (uuid4(), key_id))
+        else:
+            if previous["enabled"]:
+                raise HTTPException(409, "Disable the Cartesia key before deleting it")
+            db.execute("DELETE FROM public.ai_cartesia_keys WHERE id=%s", (key_id,))
+            changes["name"] = previous["name"]
+
+        db.execute("INSERT INTO public.ai_cartesia_audit(actor_id,key_id,action,changes) VALUES (%s,%s,%s,%s::jsonb)",
+            (actor, key_id, action, json.dumps(changes, ensure_ascii=False)))
+        db.execute("UPDATE public.ai_cartesia_management SET revision=revision+1 WHERE singleton=1")
+    return {"revision": current + 1, "id": key_id, "applied": "new_requests"}
+
+
+async def write_cartesia(key_id, revision, token, actor_header, action, edit=None):
+    settings, actor = authorize(token, actor_header, feature="Cartesia")
+    try:
+        return await asyncio.to_thread(cartesia_edit, settings, actor, key_id, revision, action, edit)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Cartesia configuration could not be saved") from None
+
+
+@cartesia_router.get("")
+async def get_cartesia_keys(x_provider_admin_token: str | None = Header(default=None), x_admin_actor: str | None = Header(default=None)):
+    settings, _ = authorize(x_provider_admin_token, x_admin_actor, feature="Cartesia")
+    try:
+        return await asyncio.to_thread(cartesia_snapshot, settings)
+    except Exception:
+        raise HTTPException(503, "Cartesia management database unavailable") from None
+
+
+@cartesia_router.post("/{key_id}")
+async def create_cartesia_key(key_id: str, edit: CartesiaKeyEdit, x_provider_admin_token: str | None = Header(default=None),
+                              x_admin_actor: str | None = Header(default=None)):
+    return await write_cartesia(key_id, edit.revision, x_provider_admin_token, x_admin_actor, "created", edit)
+
+
+@cartesia_router.put("/{key_id}")
+async def update_cartesia_key(key_id: str, edit: CartesiaKeyEdit, x_provider_admin_token: str | None = Header(default=None),
+                              x_admin_actor: str | None = Header(default=None)):
+    return await write_cartesia(key_id, edit.revision, x_provider_admin_token, x_admin_actor, "updated", edit)
+
+
+@cartesia_router.delete("/{key_id}")
+async def delete_cartesia_key(key_id: str, revision: int = Query(ge=0, le=9223372036854775807),
+                              x_provider_admin_token: str | None = Header(default=None), x_admin_actor: str | None = Header(default=None)):
+    return await write_cartesia(key_id, revision, x_provider_admin_token, x_admin_actor, "deleted")
+
+
+@cartesia_router.post("/{key_id}/restore")
+async def restore_cartesia_key_admin(key_id: str, edit: CartesiaRevision, x_provider_admin_token: str | None = Header(default=None),
+                                     x_admin_actor: str | None = Header(default=None)):
+    return await write_cartesia(key_id, edit.revision, x_provider_admin_token, x_admin_actor, "restored")

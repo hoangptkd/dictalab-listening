@@ -64,10 +64,12 @@ from .job_api import router as job_router
 app.include_router(job_router)
 from .text_gateway import router as text_router
 app.include_router(text_router)
-from .teacher_speech import router as teacher_speech_router
+from .teacher_speech import cartesia_router as cartesia_tts_router, router as teacher_speech_router
 app.include_router(teacher_speech_router)
-from .provider_admin import router as provider_admin_router
+app.include_router(cartesia_tts_router)
+from .provider_admin import cartesia_router, router as provider_admin_router
 app.include_router(provider_admin_router)
+app.include_router(cartesia_router)
 from .scenario_evaluation import router as scenario_evaluation_router
 app.include_router(scenario_evaluation_router)
 logger = logging.getLogger("dictalab.ai_generation")
@@ -108,10 +110,11 @@ async def bound_job_requests(request: Request, call_next):
                 if len(body) > 64000:
                     return JSONResponse(status_code=413, content={"detail": "evaluation input exceeds limit"})
             request._body = bytes(body)
-    if request.url.path.startswith("/v1/admin/gemini"):
+    if request.url.path.startswith(("/v1/admin/gemini", "/v1/admin/cartesia")):
         from .provider_admin import authorize
         try:
-            authorize(request.headers.get("X-Provider-Admin-Token"), request.headers.get("X-Admin-Actor"))
+            feature = "Cartesia" if request.url.path.startswith("/v1/admin/cartesia") else "Gemini"
+            authorize(request.headers.get("X-Provider-Admin-Token"), request.headers.get("X-Admin-Actor"), feature=feature)
         except HTTPException as error:
             return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
         if request.method in ("PUT", "POST"):

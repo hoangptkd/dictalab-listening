@@ -290,6 +290,7 @@ dictalab:
     tts-concurrency: ${TTS_CONCURRENCY:0}
     tts-url: ${TTS_URL:https://api.cartesia.ai/tts/bytes}
   tts:
+    cartesia-managed: ${DICTALAB_TTS_CARTESIA_MANAGED:false}
     enabled: ${DICTALAB_TTS_ENABLED:true}
     provider: ${DICTALAB_TTS_PROVIDER:cartesia}
     concurrency: ${dictalab.conversation.tts-concurrency:0}
