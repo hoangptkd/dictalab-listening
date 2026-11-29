@@ -43,6 +43,7 @@
                 const view = s1 === "history" && s2 ? "detail" : s1 || "voice";
                 const filters = Object.fromEntries(["from", "to", "topic", "skill", "q", "cursor"]
                     .map(key => [key, q.get(key)]).filter(([, value]) => value));
+                if (view === "detail" && q.get("turn")) filters.turn = q.get("turn");
                 return {route: "teacher", params: {view, sessionId: s2, filters}, query: q};
             }
             if (s0 === "vocabulary")           return { route: "vocabulary", params: { sessionId: s1 || null }, query: q };

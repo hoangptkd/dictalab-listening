@@ -47,6 +47,7 @@
 #teacher-navigation a[aria-current] { color: var(--teacher-accent); border-color: currentColor; font-weight: 700; }
 #teacher-navigation a:hover { text-decoration: underline; }
 .teacher-view a { color: var(--teacher-accent); text-underline-offset: .2em; }
+.teacher-view #teacher-evidence-turn:focus { outline: 2px solid var(--teacher-accent); outline-offset: 3px; }
 .teacher-view :is(a, button, select, input, textarea):focus-visible {
     outline: 2px solid var(--teacher-accent);
     outline-offset: 3px;

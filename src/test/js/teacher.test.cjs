@@ -186,6 +186,50 @@ test('manual always requires the user to finish even after sustained silence', (
     assert.equal(result.shouldSubmit, false);
 });
 
+test('a quiet speaker can choose manual in the lobby and keep the setting after a reload', async () => {
+    const quiet = new Float32Array(320).fill(0.014);
+    assert.equal(feed(makeVad(), quiet, 20, false).heard, false);
+    const manualVad = makeVad();
+    assert.equal(feed(manualVad, quiet, 20, true).heard, true);
+    assert.equal(feed(manualVad, silence, 160, true).shouldSubmit, false);
+    const preferences = new Map();
+    const page = teacherPage(preferences);
+    await page.show();
+    const control = page.element('#teacher-initial-record-mode');
+    control.value = 'manual';
+    control.dispatch('change');
+    const next = teacherPage(preferences);
+    await next.show();
+    assert.equal(next.element('#teacher-initial-record-mode').value, 'manual');
+    await next.element('#teacher-start-guided').dispatch('click');
+    assert.equal(next.element('#teacher-record-mode').value, 'manual');
+    next.leave();
+});
+
+test('summary explains provider failure separately from a session with no learner evidence', () => {
+    const {renderSummary} = liveHandlers(['renderSummary'], {escape: String});
+    const output = {};
+    const base = {summaryStatus: 'UNAVAILABLE', mode: 'TEACHER', summary: {}};
+    renderSummary(output, {...base, transcript: []});
+    assert.match(output.innerHTML, /Chưa đủ dữ liệu/);
+    renderSummary(output, {...base, transcript: [{role: 'LEARNER', status: 'ACCEPTED'}]});
+    assert.match(output.innerHTML, /Chưa tạo được tổng kết/);
+});
+
+test('only the completed explanation supplies a practice card, and a check clears it', async () => {
+    const card = {term: 'night shift', meaningVi: 'ca đêm', example: 'I work the night shift.'};
+    const {applyState} = liveHandlers(['applyState'], {current: () => true, setupCapture() {},
+        renderLive() {}, stopCapture() {}, canReplay: () => true});
+    const session = {state: {turnId: 'x', card}, buffer: {turnId: 'x', completed: true}};
+    await applyState(session, {phase: 'LEARNER'});
+    assert.equal(session.practiceCard, card);
+    await applyState(session, {phase: 'CHECK', turnId: 'y'});
+    assert.equal(session.practiceCard, null);
+    const interrupted = {state: {turnId: 'x', card}, buffer: {turnId: 'x', completed: false}};
+    await applyState(interrupted, {phase: 'LEARNER'});
+    assert.equal(interrupted.practiceCard, undefined);
+});
+
 test('capture requires the learner phase with a visible tab and no current request', () => {
     for (const phase of ['SPEECH_READY', 'PLAYING', 'PREPARING', 'CHECK', 'GRADING', 'CLOSED']) {
         assert.equal(canCapture({phase}, true, false), false, phase);

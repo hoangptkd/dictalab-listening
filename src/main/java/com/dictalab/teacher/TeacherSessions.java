@@ -21,6 +21,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 @Service
 @ConditionalOnProperty(name = "dictalab.teacher.enabled", havingValue = "true")
@@ -29,6 +30,10 @@ class TeacherSessions {
             LEARNER = "LEARNER", CHECK = "CHECK", GRADING = "GRADING", CLOSED = "CLOSED";
     private static final Set<String> SPEECH_VOICES = Set.of(
             "skylar", "daniel", "gemma", "archie", "jacqueline", "kyle", "victoria", "george");
+    private static final Pattern LANGUAGE_HELP = Pattern.compile("(?U)\\b(?:là gì|nghĩa|dịch|phát âm|ngữ pháp|cách dùng"
+            + "|nói.{1,80}tiếng anh|nói.{1,80}thế nào|dùng.{1,80}thế nào|what (?:does|do|did).{1,120}mean"
+            + "|what(?: s| is) the (?:difference|meaning)|(?:how (?:do|can|should) (?:i|we|you)|how to) (?:say|use|pronounce)"
+            + "|(?:could|can|would) you explain|translate|pronounce|define|grammar|vocabulary)\\b");
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final TeacherAi ai;
@@ -49,9 +54,12 @@ class TeacherSessions {
     }
 
     record State(String sessionId, String phase, String turnId, JsonNode card, Map<String, Object> check,
-                 boolean suggestEnd, boolean onboarding, Map<String, Object> feedback, String notice) {
+                 boolean suggestEnd, boolean onboarding, Map<String, Object> feedback, String notice, boolean goalUpdated) {
         State withNotice(String message) {
-            return new State(sessionId, phase, turnId, card, check, suggestEnd, onboarding, feedback, message);
+            return new State(sessionId, phase, turnId, card, check, suggestEnd, onboarding, feedback, message, goalUpdated);
+        }
+        State withGoalUpdate() {
+            return new State(sessionId, phase, turnId, card, check, suggestEnd, onboarding, feedback, notice, true);
         }
     }
 
@@ -73,12 +81,12 @@ class TeacherSessions {
                     id, user, request.toString(), fingerprint, mode, supplied, PREPARING);
             return Map.entry(id, true);
         });
-        return started.getValue() ? reply(user, started.getKey(), null, null, 0) : state(user, started.getKey());
+        return started.getValue() ? reply(user, started.getKey(), null) : state(user, started.getKey());
     }
 
     State turn(long user, String sessionId, UUID request, byte[] wav) {
         String fingerprint = hash(wav);
-        String input = transaction(() -> {
+        var claim = transaction(() -> {
             var session = lock(user, sessionId);
             var previous = first("SELECT input_fingerprint FROM teacher_turns WHERE session_id=? AND input_request=?",
                     sessionId, request.toString());
@@ -89,34 +97,52 @@ class TeacherSessions {
             require(session, LEARNER);
             phase(sessionId, PREPARING);
             db.update("UPDATE teacher_sessions SET current_turn=NULL WHERE id=?", sessionId);
-            return insertTurn(sessionId, session, "LEARNER", "PENDING", null, null, request.toString(), fingerprint);
+            String turn = insertTurn(sessionId, session, "LEARNER", "PENDING", null, null, request.toString(), fingerprint);
+            return Map.entry(turn, ((Number) profile.context(user).get("goalVersion")).longValue());
         });
-        if (input == null) return state(user, sessionId);
+        if (claim == null) return state(user, sessionId);
+        String input = claim.getKey();
         String text;
         try {
             text = ai.transcribe(user, wav);
         } catch (RuntimeException failure) {
-            text = "";
+            return failTurn(user, sessionId, input, "Dịch vụ nhận dạng giọng nói đang gián đoạn. Bạn có thể thử lại sau.");
         }
         if (text.isBlank()) return failTurn(user, sessionId, input, "Chưa nhận được lời nói rõ. Bạn có thể nói lại.");
         String acceptedText = text;
-        Number version = transaction(() -> {
+        boolean goalUpdated = transaction(() -> {
             var session = lock(user, sessionId);
-            if (!PREPARING.equals(session.get("phase"))) return null;
+            if (!PREPARING.equals(session.get("phase"))) return false;
             db.update("UPDATE teacher_turns SET turn_text=?,status='ACCEPTED' WHERE id=? AND status='PENDING'", acceptedText, input);
-            Number revision = (Number) profile.context(user).get("goalVersion");
+            boolean changed = TeacherProfile.requestedGoal(acceptedText, !str(session, "role_context").isBlank()) != null
+                    && profile.updateVoiceGoal(user, claim.getValue(), request.toString(), sessionId, input);
             if ("TEACHER".equals(session.get("mode"))) profile.completeOnboarding(user);
-            return revision;
+            return changed;
         });
-        return version == null ? state(user, sessionId) : reply(user, sessionId, input, request.toString(), version.longValue());
+        State response = reply(user, sessionId, input);
+        return goalUpdated ? response.withGoalUpdate() : response;
     }
 
-    private State reply(long user, String id, String learnerId, String goalRequest, long goalVersion) {
+    private State reply(long user, String id, String learnerId) {
         var session = own(user, id);
         if (!PREPARING.equals(session.get("phase"))) return state(user, id);
         boolean teacher = "TEACHER".equals(session.get("mode"));
-        var context = Map.of("profile", profile.context(user), "topic", session.get("topic"),
-                "starting", learnerId == null, "roleContext", session.get("role_context"), "recentTurns", promptTurns(id, 8));
+        var recentTurns = promptTurns(id, 12);
+        String learnerText = recentTurns.stream().filter(turn -> Objects.equals(learnerId, turn.get("id")))
+                .map(turn -> str(turn, "text")).findFirst().orElse("");
+        boolean languageHelp = LANGUAGE_HELP.matcher(TeacherListeningFacts.words(learnerText)).find();
+        boolean checkAllowed = teacher && learnerId != null && !languageHelp && canOfferCheck(id);
+        var learningProfile = profile.promptContext(user);
+        Object lastTopic = learningProfile.remove("topic");
+        if (lastTopic != null) learningProfile.put("lastPracticeTopic", lastTopic);
+        String topic = str(session, "topic");
+        if (teacher && learnerId == null && topic.isBlank()) {
+            topic = str(learningProfile, "goal");
+            if (topic.isBlank()) topic = Objects.toString(learningProfile.get("nextFocus"), "");
+        }
+        var context = Map.of("profile", learningProfile, "topic", topic,
+                "starting", learnerId == null, "roleContext", session.get("role_context"), "recentTurns", recentTurns,
+                "checkAllowed", checkAllowed, "languageHelpRequested", languageHelp);
         JsonNode result;
         String speech;
         String language;
@@ -128,15 +154,11 @@ class TeacherSessions {
         } catch (RuntimeException failure) {
             return failTurn(user, id, learnerId, "Chưa tạo được lời đáp. Bạn có thể nói tiếp hoặc kết thúc buổi.");
         }
-        JsonNode card = card(result.path("card"));
-        JsonNode check = teacher && card == null && "en".equals(language) && learnerId != null
-                && canOfferCheck(id) ? check(result.path("check"), speech) : null;
-        String goal = field(result, "goalChange", 300);
+        JsonNode card = languageHelp ? card(result.path("card"), learnerText, speech) : null;
+        JsonNode check = checkAllowed && card == null && "en".equals(language) ? check(result.path("check"), speech) : null;
         transaction(() -> {
             var row = lock(user, id);
             if (!PREPARING.equals(row.get("phase"))) return null;
-            if (learnerId != null && !goal.isEmpty())
-                profile.updateVoiceGoal(user, goal, goalVersion, goalRequest, id, learnerId);
             var role = result.path("roleContext");
             if (learnerId != null && role.isTextual() && role.asText().length() <= 220)
                 db.update("UPDATE teacher_sessions SET role_context=? WHERE id=?", role.asText().strip(), id);
@@ -253,8 +275,9 @@ State resolve(long user, String sessionId, String checkId, UUID request, String 
         String explanation = "Chưa chấm được câu trả lời này.";
         try {
             JsonNode grade = ai.grade(user, grading, answer);
-            String candidate = field(grade, "outcome", 10);
-            String reference = field(grade, "answerVi", 240);
+            JsonNode facts = grading.path("facts");
+            String candidate = facts.isArray() ? gradeFacts(facts, grade.path("matches")) : field(grade, "outcome", 10);
+            String reference = facts.isArray() ? expectedAnswer : field(grade, "answerVi", 240);
             String details = field(grade, "explanationVi", 240);
             if (Set.of("CORRECT", "PARTIAL", "INCORRECT").contains(candidate) && !reference.isEmpty() && !details.isEmpty()) {
                 outcome = candidate;
@@ -304,7 +327,7 @@ State resolve(long user, String sessionId, String checkId, UUID request, String 
                     ? null : node(draft.get("card"));
             return new State(id, phase, CLOSED.equals(phase) ? null : turn, card, check,
                     draft != null && LEARNER.equals(phase) && Boolean.TRUE.equals(draft.get("suggest_end")),
-                    "TEACHER".equals(session.get("mode")) && !CLOSED.equals(phase) && profile.isOnboarding(user), feedback, null);
+                    "TEACHER".equals(session.get("mode")) && !CLOSED.equals(phase) && profile.isOnboarding(user), feedback, null, false);
         });
     }
 
@@ -402,19 +425,9 @@ State resolve(long user, String sessionId, String checkId, UUID request, String 
         var listening = counts(id);
         String fallback = emptySummary(listening);
         JsonNode response = null;
-        var turns = promptTurns(id, 24);
+        var turns = summaryTurns(id);
+        var submitted = summaryChecks(id);
         if (turns.stream().anyMatch(t -> "LEARNER".equals(t.get("role")))) {
-            var submitted = db.query("""
-                    SELECT id,source_turn,status,private_payload,feedback FROM teacher_checks WHERE session_id=?
-                    AND status IN ('CORRECT','PARTIAL','INCORRECT') ORDER BY id LIMIT 12
-                    """, (rs, row) -> {
-                var check = node(rs.getString("private_payload"));
-                var feedback = rs.getString("feedback");
-                return Map.of("checkId", rs.getString("id"), "sourceTurnId", rs.getString("source_turn"),
-                        "outcome", rs.getString("status"), "question", check.path("question").asText(),
-                        "sourceQuote", check.path("sourceQuote").asText(),
-                        "explanationVi", feedback == null ? "" : node(feedback).path("explanationVi").asText());
-            }, id);
             try {
                 response = ai.summarize(user, Map.of("mode", session.get("mode"), "topic", session.get("topic"),
                         "turns", turns, "submittedChecks", submitted));
@@ -427,22 +440,152 @@ State resolve(long user, String sessionId, String checkId, UUID request, String 
             if (lockIfPresent(user, id) == null) return null;
             boolean usable = result != null && result.isObject()
                     && result.path("strengths").isArray() && result.path("improvements").isArray()
-                    && result.path("knowledge").isArray() && result.path("nextFocus").isTextual();
-            String content = !usable ? fallback : json.writeValueAsString(Map.of(
-                    "strengths", lines(result.path("strengths"), 3), "improvements", lines(result.path("improvements"), 2),
-                    "knowledge", lines(result.path("knowledge"), 3), "nextFocus", field(result, "nextFocus", 300),
-                    "listening", listening));
-            String status = usable ? "READY" : "UNAVAILABLE";
-            if (usable && !field(result, "topic", 200).isEmpty())
-                db.update("UPDATE teacher_sessions SET topic=? WHERE id=? AND topic='' AND summary_status='RUNNING'",
-                        field(result, "topic", 200), id);
-            if (db.update("UPDATE teacher_sessions SET summary_status=?,summary=? WHERE id=? AND summary_status='RUNNING'",
-                    status, content, id) == 1 && usable) profile.applySummary(user, id, result.path("observation"));
+                    && result.path("knowledge").isArray();
+            if (!usable) {
+                db.update("UPDATE teacher_sessions SET summary_status='UNAVAILABLE',summary=? WHERE id=? AND summary_status='RUNNING'",
+                        fallback, id);
+                return null;
+            }
+
+            var strengths = summaryLines(result.path("strengths"), turns, submitted, "strength", 3);
+            var improvements = summaryLines(result.path("improvements"), turns, submitted, "improvement", 2);
+            var knowledge = summaryLines(result.path("knowledge"), turns, submitted, "knowledge", 3);
+            var focus = summaryLine(result.path("nextFocus"), turns, submitted, "focus");
+            var topic = summaryLine(result.path("topic"), turns, submitted, "topic");
+            String content = json.writeValueAsString(Map.of(
+                    "strengths", strengths, "improvements", improvements, "knowledge", knowledge,
+                    "nextFocus", focus, "listening", listening, "evidenceVersion", 1));
+            if (db.update("UPDATE teacher_sessions SET summary_status='READY',summary=? WHERE id=? AND summary_status='RUNNING'",
+                    content, id) == 1) {
+                // Durable feedback needs practice from more than a single exchange.
+                long learnerTurns = turns.stream().filter(t -> "LEARNER".equals(t.get("role"))
+                        && !str(t, "text").isBlank())
+                        .map(t -> str(t, "text").strip().toLowerCase(Locale.ROOT)).distinct().limit(2).count();
+                TeacherProfile.ReviewNotes notes = learnerTurns < 2 && submitted.isEmpty()
+                        || strengths.isEmpty() && improvements.isEmpty() && knowledge.isEmpty() && focus.isEmpty()
+                        ? null : new TeacherProfile.ReviewNotes(firstNote(strengths), firstNote(improvements),
+                                firstNote(knowledge), focus.length() <= 300 && !focus.isEmpty() ? focus : null);
+                if (!topic.isEmpty())
+                    db.update("UPDATE teacher_sessions SET topic=? WHERE id=? AND topic=''", topic, id);
+                profile.applySummary(user, id, result.path("observation"), notes);
+            }
             return null;
         });
     }
 
-private Map<String, Integer> counts(String id) {
+    private List<Map<String, Object>> summaryTurns(String id) {
+        String columns = "SELECT id,role,turn_text AS text,language,turn_seq,card FROM teacher_turns WHERE session_id=?"
+                + " AND status IN ('ACCEPTED','PLAYED')";
+        var turns = db.queryForList(columns + " ORDER BY turn_seq DESC LIMIT 24", id);
+        if (turns.size() == 24) {
+            int count = db.queryForObject("SELECT COUNT(*) FROM teacher_turns WHERE session_id=?"
+                    + " AND status IN ('ACCEPTED','PLAYED')", Integer.class, id);
+            if (count > 24) {
+                var sampled = new TreeMap<Integer, Map<String, Object>>();
+                for (var candidates : List.of(
+                        turns.subList(0, 12),
+                        db.queryForList(columns + " ORDER BY turn_seq LIMIT 4", id),
+                        db.queryForList(columns + " ORDER BY turn_seq LIMIT 4 OFFSET ?", id, count / 2 - 2),
+                        db.queryForList(columns + " AND status='PLAYED' AND card IS NOT NULL ORDER BY turn_seq LIMIT 2", id),
+                        db.queryForList(columns + " AND status='PLAYED' AND card IS NOT NULL ORDER BY turn_seq DESC LIMIT 2", id))) {
+                    for (var turn : candidates) sampled.put(((Number) turn.get("turn_seq")).intValue(), turn);
+                }
+                turns = new ArrayList<>(sampled.values());
+            } else {
+                Collections.reverse(turns);
+            }
+        } else {
+            Collections.reverse(turns);
+        }
+        for (var turn : turns) {
+            var card = turn.remove("card");
+            if (card != null && "TEACHER".equals(turn.get("role")))
+                turn.put("cardTerm", node(card).path("term").asText());
+        }
+        return turns;
+    }
+
+    private List<Map<String, Object>> summaryChecks(String id) {
+        var checks = summaryChecks(id, "ASC");
+        if (checks.size() <= 6) return checks;
+        var balanced = new LinkedHashMap<String, Map<String, Object>>();
+        for (var first : checks.subList(0, 6)) balanced.put(str(first, "checkId"), first);
+        var latest = summaryChecks(id, "DESC");
+        var tail = new ArrayList<>(latest.subList(0, 6));
+        Collections.reverse(tail);
+        for (var last : tail) balanced.put(str(last, "checkId"), last);
+        return new ArrayList<>(balanced.values());
+    }
+
+    private List<Map<String, Object>> summaryChecks(String id, String order) {
+        return db.query("""
+                SELECT c.id,c.source_turn,c.status,c.private_payload,c.feedback FROM teacher_checks c
+                JOIN teacher_turns source ON source.id=c.source_turn AND source.session_id=c.session_id
+                WHERE c.session_id=? AND c.status IN ('CORRECT','PARTIAL','INCORRECT') AND c.answer IS NOT NULL
+                  AND source.role='TEACHER' AND source.status='PLAYED' AND source.language='en'
+                ORDER BY source.turn_seq %s LIMIT 12
+                """.formatted(order), (rs, row) -> {
+            var check = node(rs.getString("private_payload"));
+            var feedback = rs.getString("feedback");
+            return Map.of("checkId", rs.getString("id"), "sourceTurnId", rs.getString("source_turn"),
+                    "outcome", rs.getString("status"), "question", check.path("question").asText(),
+                    "sourceQuote", check.path("sourceQuote").asText(),
+                    "explanationVi", feedback == null ? "" : node(feedback).path("explanationVi").asText());
+        }, id);
+    }
+
+    private List<String> summaryLines(JsonNode entries, List<Map<String, Object>> turns,
+                                      List<Map<String, Object>> checks, String kind, int limit) {
+        var notes = new LinkedHashSet<String>();
+        for (var entry : entries) {
+            String text = summaryLine(entry, turns, checks, kind);
+            if (!text.isEmpty()) notes.add(text);
+            if (notes.size() == limit) break;
+        }
+        return new ArrayList<>(notes);
+    }
+
+    private String summaryLine(JsonNode entry, List<Map<String, Object>> turns, List<Map<String, Object>> checks, String kind) {
+        String checkId = field(entry, "checkId", 36);
+        if (!checkId.isEmpty()) {
+            var check = checks.stream().filter(c -> checkId.equals(c.get("checkId"))).findFirst().orElse(null);
+            if (check == null || str(check, "question").isBlank()) return "";
+            if ("strength".equals(kind) && "CORRECT".equals(check.get("outcome")))
+                return "Bạn trả lời đúng câu hỏi nghe hiểu: “" + str(check, "question") + "”.";
+            if ("focus".equals(kind) && !"CORRECT".equals(check.get("outcome")))
+                return "Lần tới, thử nghe kỹ chi tiết trong câu hỏi: “" + str(check, "question") + "”.";
+            return "";
+        }
+
+        String id = field(entry, "turnId", 36);
+        String quote = field(entry, "quote", 110);
+        if (id.isEmpty() || quote.length() < 5 || quote.codePoints().anyMatch(Character::isISOControl)) return "";
+        var turn = turns.stream().filter(t -> id.equals(t.get("id"))).findFirst().orElse(null);
+        if (turn == null || !str(turn, "text").contains(quote)) return "";
+        boolean learner = "LEARNER".equals(turn.get("role"));
+        boolean learnerEnglish = learner && TeacherProfile.englishEvidence(quote);
+        return switch (kind) {
+            case "strength" -> learnerEnglish ? "Bạn đã dùng: “" + quote + "”." : "";
+            case "improvement" -> {
+                String alternative = field(entry, "alternative", 110);
+                yield learnerEnglish && TeacherProfile.englishEvidence(alternative)
+                        && !alternative.equalsIgnoreCase(quote)
+                        ? "Bạn nói “" + quote + "”. Có thể thử “" + alternative + "”." : "";
+            }
+            case "knowledge" -> !learner ? "Cụm đã nghe: “" + quote + "”." : "";
+            case "focus" -> !learner && "en".equals(turn.get("language"))
+                    ? "Lần tới, thử dùng “" + quote + "” trong một câu mới."
+                    : learnerEnglish ? "Lần tới, thử mở rộng “" + quote + "” bằng một chi tiết cụ thể." : "";
+            case "topic" -> field(entry, "text", 200);
+            default -> "";
+        };
+    }
+
+    private static String firstNote(List<String> notes) {
+        return notes.isEmpty() || notes.get(0).length() > 300 ? null : notes.get(0);
+    }
+
+    private Map<String, Integer> counts(String id) {
         Map<String, Integer> counts = new LinkedHashMap<>();
         for (String label : List.of("correct", "partial", "incorrect", "skipped", "ungraded")) counts.put(label, 0);
         for (var item : db.queryForList("SELECT status, COUNT(*) AS total FROM teacher_checks WHERE session_id=? GROUP BY status", id)) {
@@ -455,15 +598,6 @@ private Map<String, Integer> counts(String id) {
     private String emptySummary(Map<String, Integer> listening) {
         return json.writeValueAsString(Map.of("strengths", List.of(), "improvements", List.of(), "knowledge", List.of(),
                 "nextFocus", "", "listening", listening));
-    }
-
-    private List<String> lines(JsonNode values, int limit) {
-        List<String> valid = new ArrayList<>();
-        if (values.isArray()) for (JsonNode value : values) {
-            if (value.isTextual() && !value.asText().isBlank() && value.asText().length() <= 450) valid.add(value.asText());
-            if (valid.size() == limit) break;
-        }
-        return valid;
     }
 
     private List<Map<String, Object>> promptTurns(String id, int limit) {
@@ -484,11 +618,17 @@ private Map<String, Integer> counts(String id) {
         return recent != null && recent == 0;
     }
 
-    private JsonNode card(JsonNode value) {
+    private JsonNode card(JsonNode value, String learner, String spoken) {
         String term = field(value, "term", 100);
         String meaning = field(value, "meaningVi", 240);
         String example = field(value, "example", 240);
-        if (term.isEmpty() || meaning.isEmpty() || example.isEmpty()) return null;
+        String learnerQuote = field(value, "learnerQuote", 400);
+        String speechQuote = field(value, "speechQuote", 450);
+        if (term.isEmpty() || meaning.isEmpty() || example.isEmpty() || learnerQuote.isEmpty() || speechQuote.isEmpty()
+                || !learner.contains(learnerQuote) || !spoken.contains(speechQuote)
+                || Arrays.stream(term.split("(?iu)\\s+(?:vs\\.?|versus|and|or|và)\\s+|\\s*/\\s*", -1))
+                        .anyMatch(part -> TeacherListeningFacts.words(part).isEmpty()
+                                || !TeacherListeningFacts.containsPhrase(speechQuote, part))) return null;
         return json.valueToTree(Map.of("term", term, "meaningVi", meaning, "example", example));
     }
 
@@ -498,12 +638,28 @@ private Map<String, Integer> counts(String id) {
         String question = field(value, "question", 220);
         String answer = field(value, "answerVi", 240);
         String explanation = field(value, "explanationVi", 240);
-        String sourceLower = source.toLowerCase(Locale.ROOT);
-        String questionLower = question.toLowerCase(Locale.ROOT);
         if (!Set.of("MCQ", "SHORT").contains(kind) || source.length() < 8 || !spoken.contains(source)
                 || question.isEmpty() || answer.isEmpty() || explanation.isEmpty()
-                || spoken.toLowerCase(Locale.ROOT).contains(questionLower)
-                || questionLower.contains(sourceLower) || questionLower.contains(answer.toLowerCase(Locale.ROOT))) return null;
+                || TeacherListeningFacts.copiesSpeech(question, spoken)) return null;
+        var proposedFacts = value.path("facts");
+        if (!proposedFacts.isArray() || proposedFacts.isEmpty() || proposedFacts.size() > 2) return null;
+        var facts = new ArrayList<Map<String, String>>();
+        var distinctFacts = new HashSet<String>();
+        var requests = new HashSet<String>();
+        for (JsonNode fact : proposedFacts) {
+            String factType = field(fact, "kind", 8);
+            String requested = field(fact, "questionQuote", 220);
+            String quote = field(fact, "sourceQuote", 120);
+            String factAnswer = field(fact, "answerVi", 80);
+            if (TeacherListeningFacts.words(requested).isEmpty() || !question.contains(requested)
+                    || !requests.add(TeacherListeningFacts.words(requested))
+                    || quote.isEmpty() || factAnswer.isEmpty() || !source.contains(quote)
+                    || !TeacherListeningFacts.supports(factType, requested, spoken, quote, factAnswer)
+                    || !TeacherListeningFacts.answerContainsFact(answer, factAnswer)
+                    || TeacherListeningFacts.answerContainsFact(question, factAnswer)
+                    || !distinctFacts.add(TeacherListeningFacts.optionKey(factAnswer))) return null;
+            facts.add(Map.of("kind", factType, "questionQuote", requested, "sourceQuote", quote, "answerVi", factAnswer));
+        }
         var options = new ArrayList<Map<String, String>>();
         String correct = field(value, "correctId", 1);
         if ("MCQ".equals(kind)) {
@@ -513,14 +669,28 @@ private Map<String, Integer> counts(String id) {
             for (JsonNode candidate : candidates) {
                 if (!candidate.isTextual()) return null;
                 String text = candidate.asText().strip();
-                if (text.isEmpty() || text.length() > 160 || !distinct.add(text.toLowerCase(Locale.ROOT))
-                        || text.toLowerCase(Locale.ROOT).contains(sourceLower)) return null;
-                options.add(Map.of("id", Integer.toString(options.size() + 1), "text", text));
+                if (text.isEmpty() || text.length() > 160 || !distinct.add(TeacherListeningFacts.optionKey(text))
+                        || TeacherListeningFacts.copiesSpeech(text, spoken)) return null;
+                String optionId = Integer.toString(options.size() + 1);
+                boolean agrees = facts.stream().allMatch(fact -> TeacherListeningFacts.answerContainsFact(text, fact.get("answerVi")));
+                if (agrees != correct.equals(optionId)) return null;
+                options.add(Map.of("id", optionId, "text", text));
             }
-            if (options.stream().noneMatch(x -> correct.equals(x.get("id")))) return null;
+            if (options.stream().noneMatch(x -> correct.equals(x.get("id"))
+                    && TeacherListeningFacts.optionKey(answer).equals(TeacherListeningFacts.optionKey(x.get("text"))))) return null;
         }
         return json.valueToTree(Map.of("kind", kind, "sourceQuote", source, "question", question, "answerVi", answer,
-                "explanationVi", explanation, "correctId", correct, "options", options));
+                "explanationVi", explanation, "correctId", correct, "options", options, "facts", facts));
+    }
+
+    private static String gradeFacts(JsonNode facts, JsonNode marks) {
+        if (facts.isEmpty() || !marks.isArray() || marks.size() != facts.size()) return "UNGRADED";
+        int matched = 0;
+        for (JsonNode mark : marks) {
+            if (!mark.isTextual() || !Set.of("MATCHED", "MISSING", "CONTRADICTED").contains(mark.asText())) return "UNGRADED";
+            if ("MATCHED".equals(mark.asText())) matched++;
+        }
+        return matched == facts.size() ? "CORRECT" : matched > 0 ? "PARTIAL" : "INCORRECT";
     }
 
     private String feedback(String outcome, String answer, String explanation) {

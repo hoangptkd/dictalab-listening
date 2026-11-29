@@ -120,7 +120,7 @@ class TeacherVoiceIntegrationTest {
             entered.countDown();
             if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("fixture timeout");
             return json.readTree("""
-                    {"outcome":"PARTIAL","answerVi":"Thư viện lúc 9 giờ","explanationVi":"Đúng địa điểm, nhưng thiếu thời gian."}
+                    {"matches":["MATCHED","MISSING"],"explanationVi":"Đúng địa điểm, nhưng thiếu thời gian."}
                     """);
         });
         var pool = Executors.newSingleThreadExecutor();
@@ -142,17 +142,12 @@ class TeacherVoiceIntegrationTest {
 
     @Test void shortAnswerAutoResumesAndSummaryCountsOnlyTheFinalDecision() throws Exception {
         var draft = check("SHORT");
-        ((tools.jackson.databind.node.ObjectNode) draft.path("check")).put("answerVi", "Thư viện");
         when(ai.reply(eq(owner.getId()), eq(true), anyMap())).thenReturn(
                 json.readTree("""
                         {"spokenText":"Where are you going today?","language":"en"}
                         """), draft);
         when(ai.grade(eq(owner.getId()), any(), eq("Ở thư viện"))).thenReturn(json.readTree("""
-                {"outcome":"PARTIAL","answerVi":"Thư viện lúc 9 giờ","explanationVi":"Đúng địa điểm, còn thiếu giờ hẹn."}
-                """));
-        when(ai.summarize(eq(owner.getId()), anyMap())).thenReturn(json.readTree("""
-                {"strengths":["Nhận ra địa điểm."],"improvements":[],"knowledge":[],
-                 "nextFocus":"Nghe thời điểm trong một lời hẹn.","topic":"Hẹn gặp","observation":{}}
+                {"matches":["MATCHED","MISSING"],"answerVi":"Nhà hàng lúc 10 giờ","explanationVi":"Đúng địa điểm, còn thiếu giờ hẹn."}
                 """));
         var start = request(PATH, Map.of("requestId", id(), "mode", "TEACHER"), 200);
         String session = as(start, "sessionId");
@@ -161,6 +156,10 @@ class TeacherVoiceIntegrationTest {
         var outgoing = upload(base, id(), wav());
         var active = play(base, as(outgoing, "turnId"));
         String check = active.path("check").path("id").asText();
+        when(ai.summarize(eq(owner.getId()), anyMap())).thenReturn(json.valueToTree(Map.of(
+                "strengths", java.util.List.of("Khen không có bằng chứng"), "improvements", java.util.List.of(),
+                "knowledge", java.util.List.of(), "nextFocus", Map.of("checkId", check),
+                "topic", Map.of("turnId", as(outgoing, "turnId"), "quote", SOURCE, "text", "Hẹn gặp"))));
         var result = request(base + "/checks/" + check + "/resolve",
                 Map.of("requestId", id(), "action", "SUBMIT", "answerVi", "Ở thư viện"), 200);
         assertThat(as(result, "phase")).isEqualTo("LEARNER");
@@ -172,6 +171,8 @@ class TeacherVoiceIntegrationTest {
             mvc.perform(get(base).with(user(DictaLabPrincipal.from(owner)))).andExpect(status().isOk())
                     .andExpect(jsonPath("$.summaryStatus").value("READY"))
                     .andExpect(jsonPath("$.topic").value("Hẹn gặp"))
+                    .andExpect(jsonPath("$.summary.strengths").isEmpty())
+                    .andExpect(jsonPath("$.summary.nextFocus").isNotEmpty())
                     .andExpect(jsonPath("$.summary.listening.partial").value(1))
                     .andExpect(jsonPath("$.summary.listening.incorrect").value(0));
         });
@@ -250,7 +251,109 @@ class TeacherVoiceIntegrationTest {
         return json.valueToTree(Map.of("spokenText", SOURCE, "language", "en", "check", Map.of(
                 "kind", kind, "sourceQuote", SOURCE, "question", "Hẹn gặp ở đâu, và khi nào?",
                 "options", new String[]{"Thư viện lúc 9 giờ", "Nhà hàng lúc 10 giờ"}, "correctId", "1",
-                "answerVi", "Thư viện lúc 9 giờ", "explanationVi", "Lời hẹn nêu cả địa điểm và giờ.")));
+                "answerVi", "Thư viện lúc 9 giờ", "explanationVi", "Lời hẹn nêu cả địa điểm và giờ.",
+                "facts", java.util.List.of(
+                        Map.of("kind", "DETAIL", "questionQuote", "ở đâu", "sourceQuote", "the library", "answerVi", "thư viện"),
+                        Map.of("kind", "TIME", "questionQuote", "khi nào", "sourceQuote", "at nine", "answerVi", "9 giờ")))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"wrong-key", "duplicate", "missing-evidence", "unanswerable", "copied-transcript", "negated-time"})
+    void rejectsCheckThatDoesNotTestOneAnswerGroundedInWhatWasHeard(String defect) throws Exception {
+        var draft = (tools.jackson.databind.node.ObjectNode) check("MCQ");
+        var quiz = (tools.jackson.databind.node.ObjectNode) draft.path("check");
+        var place = (tools.jackson.databind.node.ObjectNode) quiz.path("facts").get(0);
+        switch (defect) {
+            case "wrong-key" -> quiz.put("correctId", "2");
+            case "duplicate" -> quiz.putArray("options").add("Thư viện lúc 9 giờ").add("9h tại thư viện");
+            case "missing-evidence" -> place.put("sourceQuote", "the train station");
+            case "unanswerable" -> {
+                quiz.put("question", "Ai sẽ mang vé đến, và khi nào?");
+                place.put("questionQuote", "Ai sẽ mang vé đến");
+            }
+            case "copied-transcript" -> quiz.putArray("options").add("Thư viện lúc 9 giờ").add("Meet me inside the library");
+            case "negated-time" -> {
+                draft.put("spokenText", "Meet me inside the library at nine, not ten.");
+                quiz.put("sourceQuote", draft.path("spokenText").asText()).put("answerVi", "Thư viện lúc 10 giờ");
+                quiz.putArray("options").add("Thư viện lúc 10 giờ").add("Thư viện lúc 9 giờ");
+                ((tools.jackson.databind.node.ObjectNode) quiz.path("facts").get(1)).put("sourceQuote", "ten").put("answerVi", "10 giờ");
+            }
+            default -> throw new AssertionError(defect);
+        }
+        assertThat(as(playReply(draft), "phase")).isEqualTo("LEARNER");
+    }
+
+    @Test void acceptsEverydayReasonWithoutAnEnglishVietnameseVocabularyList() throws Exception {
+        JsonNode reply = json.readTree("""
+                {"spokenText":"I took an umbrella because rain was forecast. Did you bring one?","language":"en",
+                 "check":{"kind":"MCQ","sourceQuote":"I took an umbrella because rain was forecast.",
+                   "question":"Vì sao người nói mang ô?","options":["Vì dự báo có mưa","Vì trời nắng quá"],"correctId":"1",
+                   "answerVi":"Vì dự báo có mưa","explanationVi":"Người nói nhắc dự báo có mưa.",
+                   "facts":[{"kind":"DETAIL","questionQuote":"Vì sao","sourceQuote":"rain was forecast","answerVi":"dự báo có mưa"}]}}
+                """);
+        var played = playReply(reply);
+        assertThat(as(played, "phase")).isEqualTo("CHECK");
+        assertThat(played.toString()).doesNotContain("sourceQuote", "questionQuote", "answerVi", "correctId", "facts");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Ca đêm là gì?", "Could you explain night shift?", "I work the night shift."})
+    void cardRequiresLanguageRequestAndMatchingSpokenTerm(String learner) throws Exception {
+        when(ai.transcribe(eq(owner.getId()), any())).thenReturn(learner);
+        JsonNode candidate = json.valueToTree(Map.of("spokenText", "Night shift nghĩa là ca đêm.", "language", "vi",
+                "card", Map.of("term", "night shift", "meaningVi", "ca đêm", "example", "I work the night shift.",
+                        "learnerQuote", learner, "speechQuote", "Night shift nghĩa là ca đêm.")));
+        when(ai.reply(eq(owner.getId()), eq(false), anyMap())).thenReturn(candidate);
+        var start = start("FREE");
+        var base = PATH + "/" + as(start, "sessionId");
+        assertThat(start.path("card").isNull()).isTrue();
+        play(base, as(start, "turnId"));
+        var reply = upload(base, id(), wav());
+        assertThat(reply.path("card").isNull()).isEqualTo(learner.startsWith("I work"));
+        assertThat(reply.toString()).doesNotContain("learnerQuote", "speechQuote");
+        assertThat(play(base, as(reply, "turnId")).path("card").isNull()).isTrue();
+    }
+
+    private JsonNode playReply(JsonNode reply) throws Exception {
+        when(ai.reply(eq(owner.getId()), eq(true), anyMap())).thenReturn(
+                json.valueToTree(Map.of("spokenText", "How is your morning?", "language", "en")), reply);
+        var start = start("TEACHER");
+        var base = PATH + "/" + as(start, "sessionId");
+        play(base, as(start, "turnId"));
+        return play(base, as(upload(base, id(), wav()), "turnId"));
+    }
+
+    @Test void guidedOpenerUsesCurrentGoalAndFreeOpenerKeepsItsOwnTopic() throws Exception {
+        String goal = "Discuss homework with my child's teacher";
+        db.update("INSERT INTO teacher_profiles(user_id,goal,goal_version,next_focus) VALUES (?,?,1,?)",
+                owner.getId(), goal, "Practise train timetables");
+        when(ai.reply(eq(owner.getId()), anyBoolean(), anyMap())).thenReturn(
+                json.valueToTree(Map.of("spokenText", "Hi there!", "language", "en")));
+        request(PATH, Map.of("requestId", id(), "mode", "TEACHER"), 200);
+        start("FREE");
+        verify(ai).reply(eq(owner.getId()), eq(true), argThat(input -> goal.equals(input.get("topic"))));
+        verify(ai).reply(eq(owner.getId()), eq(false), argThat(input -> "Daily Life".equals(input.get("topic"))));
+    }
+
+    @Test void aLiteralTimeCannotBeInventedOrDisguisedAsATranslatedDetail() {
+        String speech = "We should meet at nine.";
+        assertThat(TeacherListeningFacts.supports("TIME", "mấy giờ", speech, "at nine", "9 giờ")).isTrue();
+        assertThat(TeacherListeningFacts.supports("TIME", "mấy giờ", speech, "at nine", "9 giờ sáng")).isFalse();
+        assertThat(TeacherListeningFacts.supports("TIME", "mấy giờ", speech, "at nine", "21 giờ sáng")).isFalse();
+        assertThat(TeacherListeningFacts.supports("DETAIL", "mấy giờ", speech, "at nine", "10 giờ")).isFalse();
+    }
+
+    @Test void transcriptionServiceFailureReturnsTheTurnWithoutBlamingTheLearner() throws Exception {
+        when(ai.reply(eq(owner.getId()), eq(true), anyMap())).thenReturn(
+                json.valueToTree(Map.of("spokenText", "Ready?", "language", "en")));
+        var session = start("TEACHER");
+        String base = PATH + "/" + as(session, "sessionId");
+        play(base, as(session, "turnId"));
+        when(ai.transcribe(eq(owner.getId()), any())).thenThrow(new IllegalStateException("unavailable"));
+        var state = upload(base, id(), wav());
+        assertThat(as(state, "phase")).isEqualTo("LEARNER");
+        assertThat(as(state, "notice")).contains("Dịch vụ nhận dạng");
+        verify(ai, times(1)).reply(eq(owner.getId()), eq(true), anyMap());
     }
 
     private JsonNode start(String mode) throws Exception {

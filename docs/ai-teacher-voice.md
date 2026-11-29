@@ -2,7 +2,11 @@
 
 AI Teacher và Free Conversation dùng chung một phiên thoại theo lượt tại /ai-teacher. Hồ sơ và transcript đã đóng nằm trong Core. Gemini đã cấu hình trong DictaLab nhận dạng giọng nói và tạo phản hồi có cấu trúc. Cartesia tạo WAV. Listening Check phát lại buffer của chính lượt Teacher đã nghe. Lượt thường gọi nhận dạng, sinh lời đáp và tổng hợp giọng mỗi bước một lần. Replay, MCQ và Skip xử lý tại trình duyệt hoặc Core. Short Answer có một lần gọi chấm ý. Tổng kết và quan sát hồ sơ dùng chung một lần gọi khi phiên có bằng chứng.
 
-Tổng kết và Learning Profile dùng kết quả chấm ý của Listening Check làm bằng chứng nghe hiểu. Khi chấm câu trả lời ngắn, Gemini đối chiếu từng ý trong câu hỏi với đoạn đã phát. Nếu câu hỏi yêu cầu cả nơi đến và giờ đi, trả lời đúng một ý được tính đúng một phần. Câu trả lời viết bằng tiếng Việt và yêu cầu giải thích bằng tiếng Việt đều hợp lệ. Nhận xét về diễn đạt hoặc nền tảng ngôn ngữ cần dẫn cụm tiếng Anh cụ thể học viên đã nói.
+Tổng kết dùng dẫn chứng từ lời đã nhận, âm thanh đã phát trọn hoặc câu hỏi nghe đã xử lý. Với Short Answer, Gemini đối chiếu từng ý với căn cứ của câu hỏi. Core tính kết quả từ các ý được chấm và giữ đáp án tham chiếu của đề mới. Nếu câu hỏi yêu cầu cả nơi đến và giờ đi, trả lời đúng một ý được tính đúng một phần. Câu trả lời tiếng Việt và yêu cầu giải thích bằng tiếng Việt đều hợp lệ.
+
+Trong AI Teacher, mục tiêu hiện tại định hướng câu mở đầu. Chủ đề của Free Conversation dùng cho buổi hiện tại. Trang Tiến trình cho phép xem hoặc sửa mục tiêu và mở lại hai buổi làm bằng chứng cho mỗi lần đổi mức. Khi nhận dạng được một yêu cầu đổi mục tiêu dài hạn rõ ràng qua giọng, Core dùng lời học viên để cập nhật cùng trường mục tiêu và kiểm phiên bản trước khi lưu.
+
+Chọn chốt lượt thủ công ngay ở sảnh nếu cần thời gian suy nghĩ hoặc nói nhỏ. Khi lời giải thích đã phát trọn, thẻ từ vựng liên quan còn hiện trong lượt nói kế tiếp để học viên có thể tự đặt câu. Trong pha Listening Check, giao diện chỉ hiện điều khiển của câu hỏi nghe.
 
 ## Chọn giọng trên web
 

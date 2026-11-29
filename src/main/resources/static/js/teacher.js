@@ -13,7 +13,8 @@
             let power = 0;
             for (const sample of samples) power += sample * sample;
             const duration = samples.length * 1000 / rate;
-            if (Math.sqrt(power / samples.length) >= 0.016) {
+            // Manual capture has an explicit send action, so it can accept a quieter voice.
+            if (Math.sqrt(power / samples.length) >= (manual ? 0.008 : 0.016)) {
                 speech += duration;
                 silence = 0;
                 if (speech >= 180) heard = true;
@@ -126,6 +127,7 @@
     ];
     const voiceChoiceKey = "dictalab.teacher.voice";
     const voiceRotationKey = "dictalab.teacher.voice-rotation";
+    const recordModeKey = "dictalab.teacher.record-mode";
     const outcomes = {CORRECT: "Đúng", PARTIAL: "Đúng một phần", INCORRECT: "Chưa đúng", UNGRADED: "Chưa chấm được"};
     const formatDate = new Intl.DateTimeFormat("vi-VN", {dateStyle: "medium", timeStyle: "short"});
     let availability;
@@ -303,10 +305,18 @@
                 <p class="teacher-hint" id="teacher-next-voice"></p>
                 <p class="teacher-error" id="teacher-preview-status" role="status"></p>
             </div>
+            <div class="teacher-voice-picker">
+                <label for="teacher-initial-record-mode">Khi nào gửi lời của bạn?</label>
+                <select id="teacher-initial-record-mode">
+                    <option value="auto">Tự động khi ngừng nói</option>
+                    <option value="manual">Khi tôi bấm “Tôi đã nói xong”</option>
+                </select>
+            </div>
             <div class="teacher-modes">
                 <section class="teacher-panel teacher-mode">
                     <h2>AI Teacher</h2>
                     <p>Trò chuyện theo mục tiêu của bạn, nhận gợi ý khi bí và góp ý ở điểm dừng phù hợp.</p>
+                    <a href="${viewRoot}/progress" data-teacher-view="progress">Xem hoặc sửa mục tiêu học</a>
                     <button type="button" class="primary-button" id="teacher-start-guided">Bắt đầu với AI Teacher</button>
                 </section>
                 <form class="teacher-panel teacher-mode" id="teacher-start-free">
@@ -325,6 +335,9 @@
             </div>
             <p class="teacher-hint">Âm thanh được xử lý khi luyện nói. Nội dung đã nhận dạng có thể được lưu trong lịch sử của bạn.</p>`;
         const choice = root.querySelector("#teacher-voice-choice");
+        const recordMode = root.querySelector("#teacher-initial-record-mode");
+        recordMode.value = readVoiceSetting(recordModeKey) === "manual" ? "manual" : "auto";
+        recordMode.addEventListener("change", () => storeVoiceSetting(recordModeKey, recordMode.value));
         const next = root.querySelector("#teacher-next-voice");
         const preview = root.querySelector("#teacher-preview-voice");
         const previewStatus = root.querySelector("#teacher-preview-status");
@@ -397,7 +410,11 @@
             "abandon", "card", "check", "live-error", "feedback", "onboarding", "skip-onboarding", "end-suggestion", "continue"]
             .map(id => [id, element(id)]));
         session.ui.end.addEventListener("click", () => end(session));
-        session.ui["record-mode"].addEventListener("change", event => { session.manual = event.target.value === "manual"; });
+        session.ui["record-mode"].value = session.manual ? "manual" : "auto";
+        session.ui["record-mode"].addEventListener("change", event => {
+            session.manual = event.target.value === "manual";
+            storeVoiceSetting(recordModeKey, event.target.value);
+        });
         session.ui.send.addEventListener("click", () => submitCapture(session));
         session.ui.retry.addEventListener("click", () => retry(session));
         session.ui.abandon.addEventListener("click", () => abandon(session));
@@ -417,7 +434,8 @@
         bridge().stopRecordedAudio();
         window.speechSynthesis?.cancel();
         const rotatesVoice = !preferredVoice;
-        const session = {request: new AbortController(), busy: true, phase: "CONNECTING", voice: nextVoice()};
+        const session = {request: new AbortController(), busy: true, phase: "CONNECTING", voice: nextVoice(),
+            manual: root.querySelector("#teacher-initial-record-mode").value === "manual"};
         live = session;
         mountLive(session, mode);
         try {
@@ -566,9 +584,11 @@
         stopCapture(session);
         session.busy = true;
         session.phase = "PREPARING";
+        session.practiceCard = null;
         session.dismissedSuggestion = session.state.turnId;
         session.error = "";
         session.feedback = "";
+        session.goalUpdated = false;
         renderLive(session);
         try {
             const rawBody = encodeWav(capture.frames, session.context.sampleRate);
@@ -602,8 +622,12 @@
 
     async function applyState(session, state) {
         if (!current(session)) return;
+        if (state.phase !== "LEARNER") session.practiceCard = null;
+        else if (session.buffer?.completed && session.state?.card && session.buffer.turnId === session.state.turnId)
+            session.practiceCard = session.state.card;
         session.state = state;
         session.phase = state.phase;
+        if (state.goalUpdated) session.goalUpdated = true;
         session.busy = false;
         session.recovery = "";
         session.error = state.notice || "";
@@ -885,7 +909,7 @@
             abandon: "Đoạn tiếng chưa phát trọn · Mic tắt"}[session.recovery] || labels[phase] || "";
         setText(ui["voice-status"], status);
         setText(ui["live-error"], session.error || "");
-        setText(ui.feedback, checking ? "" : session.feedback || "");
+        setText(ui.feedback, checking ? "" : session.feedback || (session.goalUpdated ? "Đã cập nhật mục tiêu học dài hạn." : ""));
         ui.voice.dataset.phase = session.speaking && session.recovery !== "play" ? "playing" : learner && session.capture?.node ? "learner" : "paused";
         ui.voice.classList.toggle("teacher-check-voice", checking && session.recovery !== "state");
         ui.controls.hidden = !learner || Boolean(session.recovery);
@@ -900,7 +924,8 @@
         ui.onboarding.hidden = !session.state?.onboarding || session.skippedOnboarding || ["CHECK", "GRADING"].includes(phase);
         ui["skip-onboarding"].disabled = session.skippingOnboarding;
         ui["end-suggestion"].hidden = !learner || !session.state?.suggestEnd || session.dismissedSuggestion === session.state.turnId;
-        const card = session.speaking && session.recovery !== "play" && session.state?.card;
+        const card = learner && !session.recovery ? session.practiceCard
+            : session.speaking && session.recovery !== "play" && session.state?.card;
         const cardMarkup = card ? `<aside class="teacher-card" aria-labelledby="teacher-term" role="status">
             <h3 id="teacher-term" lang="en">${escape(card.term)}</h3>
             <p>${escape(card.meaningVi)}</p><p lang="en">${escape(card.example)}</p></aside>` : "";
@@ -1010,12 +1035,13 @@
     }
 
     async function showDetail(signal, sessionId, filters) {
+        const {turn: evidenceTurn, ...historyQuery} = filters;
         const path = `/sessions/${encodeURIComponent(sessionId)}`;
         const data = await api(path, {signal});
         if (signal.aborted) return;
         const title = data.topic || modeLabel(data.mode);
         root.innerHTML = `
-            <p><a href="${escape(historyUrl(null, filters))}" data-teacher-view="history">← Về lịch sử luyện nói</a></p>
+            <p><a href="${escape(historyUrl(null, historyQuery))}" data-teacher-view="history">← Về lịch sử luyện nói</a></p>
             <div class="teacher-panel teacher-result-heading">
                 <div><h2>${escape(title)}</h2><p>${modeLabel(data.mode)}${data.skill ? ` · ${escape(lookup(skills, data.skill))}` : ""}</p></div>
                 <time datetime="${escape(data.endedAt)}">${dateLabel(data.endedAt)}</time>
@@ -1027,12 +1053,13 @@
                 <h2 id="teacher-transcript-label">Nội dung hội thoại</h2>
                 ${data.transcript.length ? `<p class="teacher-hint">Lời của bạn được nhận dạng tự động và có thể có sai sót.</p>
                     <ol class="teacher-transcript">${data.transcript.map(item => `
-                        <li><strong>${item.role === "LEARNER" ? "Bạn" : modeLabel(data.mode)}</strong>
+                        <li${item.turnId === evidenceTurn ? ' id="teacher-evidence-turn" tabindex="-1"' : ""}><strong>${item.role === "LEARNER" ? "Bạn" : modeLabel(data.mode)}</strong>
                             <p>${item.status === "ABANDONED" || !item.text ? "Lượt này phát chưa trọn vẹn." : escape(item.text)}</p></li>`).join("")}</ol>`
                     : "<p>Buổi này chưa có lượt hội thoại được lưu.</p>"}
             </section>`;
         const summary = root.querySelector("#teacher-summary");
         renderSummary(summary, data);
+        if (evidenceTurn) root.querySelector("#teacher-evidence-turn")?.focus();
         if (!["PENDING", "RUNNING"].includes(data.summaryStatus)) return;
         let timer;
         let attempts = 0;
@@ -1062,7 +1089,7 @@
         timer = setTimeout(poll, 2400);
     }
 
-    function renderSummary(container, {summary, summaryStatus, mode}) {
+    function renderSummary(container, {summary, summaryStatus, mode, transcript}) {
         if (["PENDING", "RUNNING"].includes(summaryStatus)) {
             container.innerHTML = '<p role="status">Đang chuẩn bị tổng kết…</p>';
             return;
@@ -1073,7 +1100,10 @@
             + items("Điều đáng nhớ", summary?.knowledge) + (summary?.nextFocus ? `<div><h3>Lần sau</h3><p>${escape(summary.nextFocus)}</p></div>` : "");
         const counts = summary?.listening;
         const results = {correct: "Đúng", partial: "Đúng một phần", incorrect: "Chưa đúng", skipped: "Bỏ qua", ungraded: "Chưa chấm"};
-        container.innerHTML = `${notes || '<p role="status">Chưa đủ dữ liệu để tổng kết buổi luyện này.</p>'}
+        const missing = summaryStatus === "UNAVAILABLE" && transcript?.some(t => t.role === "LEARNER" && t.status === "ACCEPTED")
+            ? "Chưa tạo được tổng kết. Bạn vẫn có thể xem lại nội dung hội thoại."
+            : "Chưa đủ dữ liệu để tổng kết buổi luyện này.";
+        container.innerHTML = `${notes || `<p role="status">${missing}</p>`}
             ${mode === "TEACHER" && counts ? `<h3>Kết quả câu hỏi nghe hiểu</h3><dl class="teacher-counts">
                 ${Object.entries(results).map(([key, label]) => `<div><dt>${label}</dt><dd>${Number(counts[key]) || 0}</dd></div>`).join("")}</dl>` : ""}`;
     }
@@ -1097,6 +1127,7 @@
             </section>
             <section class="teacher-panel teacher-result" aria-labelledby="teacher-levels-label">
                 <h2 id="teacher-levels-label">Mức hiện tại</h2>
+                <p class="teacher-hint">Mức tham khảo dựa trên những gì bạn đã luyện qua nhiều buổi.</p>
                 <dl class="teacher-levels">${Object.entries(skills).map(([skill, label]) => `
                     <div><dt>${label}</dt><dd>${lookup(levels, profile.levels?.[skill], levels.UNASSESSED)}</dd></div>`).join("")}</dl>
             </section>
@@ -1108,8 +1139,11 @@
                 ${profile.levelHistory?.length ? `<ol class="teacher-level-history">${profile.levelHistory.map(change => `
                     <li><div><strong>${lookup(skills, change.skill)}</strong>
                         <time datetime="${escape(change.changedAt)}">${dateLabel(change.changedAt)}</time></div>
-                        <p>${lookup(levels, change.previousLevel)} → ${lookup(levels, change.newLevel)}</p><p>${escape(change.reason)}</p></li>`).join("")}</ol>`
-                    : "<p>Chưa có thay đổi mức nào.</p>"}
+                        <p>${lookup(levels, change.previousLevel)} → ${lookup(levels, change.newLevel)}</p><p>${escape(change.reason)}</p>
+                        ${(change.evidence || []).filter(ref => ref.sessionId).map((ref, i) =>
+                            `<a href="${escape(historyUrl(ref.sessionId, ref.turnId ? {turn: ref.turnId} : {}))}" data-teacher-view="detail"
+                                data-session-id="${escape(ref.sessionId)}">${i === 0 ? "Xem buổi gần nhất" : "Xem buổi trước đó"}</a>`).join(" · ")}</li>`).join("")}</ol>`
+                    : "<p>Các lần đổi mức sẽ xuất hiện ở đây kèm buổi luyện làm bằng chứng.</p>"}
             </section>`;
         const form = root.querySelector("#teacher-goal-form");
         const status = form.querySelector("#teacher-goal-status");

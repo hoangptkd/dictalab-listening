@@ -12,6 +12,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.text.BreakIterator;
 import java.text.Normalizer;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -27,15 +28,27 @@ import java.util.regex.Pattern;
 class TeacherProfile {
     private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
     private static final Pattern GOAL_INTENT = Pattern.compile(
-            "(?:^|[.!?]\\s+)(?:actually,?\\s+|please\\s+)?"
-            + "(from now on|going forward|in future sessions|for future sessions|i want to work towards|"
-            + "my (new |long[- ]term |learning )?goal is|i (want|would like) to (change|update|set) my (learning )?goal|"
-            + "từ (nay|giờ|bây giờ),? (tôi|mình|em) muốn|các buổi sau,? (tôi|mình|em) muốn|"
-            + "(?:từ (nay|giờ|bây giờ),? )?mục tiêu (mới |dài hạn |học tập )?của (tôi|mình|em) là|"
-            + "(tôi|mình|em) muốn (đổi|thay đổi|cập nhật|đặt) mục tiêu)\\b", Pattern.UNICODE_CHARACTER_CLASS);
+            "^(?:actually,?\\s+|please\\s+)?(?:"
+            + "(?:from now on|going forward|in future sessions|for future sessions),? (?:i want|i would like|i['’]d like) to(?= (?:practi[cs]e|learn|improve|work on|focus on|study|train)\\b)|"
+            + "i want to work towards|my (?:new |long[- ]term |learning )?goal is|"
+            + "(?:i want|i would like|i['’]d like) to (?:change|update|set) my (?:learning )?goal (?:to|as)|"
+            + "(?:từ (?:nay|giờ|bây giờ)|các buổi sau),? (?:tôi|mình|em) muốn(?= (?:tập|luyện|học|ôn|cải thiện|tập trung)\\b)|"
+            + "(?:từ (?:nay|giờ|bây giờ),? )?mục tiêu (?:mới |dài hạn |học tập )?của (?:tôi|mình|em) là|"
+            + "(?:tôi|mình|em) muốn (?:đổi|thay đổi|cập nhật|đặt) mục tiêu (?:sang|thành|là))\\b[\\s,:]+",
+            Pattern.UNICODE_CHARACTER_CLASS | Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern GOAL_NEGATION = Pattern.compile(
-            "^\\s*[,;:\\-]?\\s*(?:i |tôi |mình |em |please )*(do not|don't|never|not asking|không|đừng|chưa)\\b",
-            Pattern.UNICODE_CHARACTER_CLASS);
+            "^(?:[,.!?:;\"“‘]|(?:i |tôi |mình |em |please )*(?:do not|don't|never|not|không|đừng|chưa)\\b)",
+            Pattern.UNICODE_CHARACTER_CLASS | Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final Pattern LEARNING_SCOPE = Pattern.compile(
+            "\\b(?:learning goal|future sessions|english|language learning|practi[cs]e (?:job )?interviews|"
+            + "mục tiêu học tập|các buổi sau|tiếng anh|(?:tập|luyện) phỏng vấn)\\b",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern ENGLISH_SIGNAL = Pattern.compile(
+            "\\b(?:i|i'm|i've|we|you|they|it|this|that|the|a|an|my|your|our|can|could|would|should|do|does|did|will|was|were|have|had|has|is|are|to|in|for|with|of|from)\\b",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern HELP_REQUEST = Pattern.compile(
+            "^(?:can (?:you|i) |could (?:you|i) |how do i |what does |i don.t understand |please )"
+            + ".*\\b(?:explain|say|mean|understand|repeat|translate|slower)\\b", Pattern.CASE_INSENSITIVE);
     private static final Set<String> CONTEXTS = Set.of("DAILY_LIFE", "WORK", "TRAVEL", "JOB_INTERVIEW");
     private final JdbcTemplate db;
     private final ObjectMapper json;
@@ -68,6 +81,7 @@ class TeacherProfile {
                                String nextFocus) {}
     private record Observation(Skill skill, Level level, String context, String reason, Evidence evidence,
                                String evidenceKey) {}
+    record ReviewNotes(String strength, String weakness, String review, String nextFocus) {}
     private record ClosedSession(OffsetDateTime endedAt, String topic, String skill, String summary) {}
     private record Anchor(String sessionId, OffsetDateTime endedAt, Level level, String context,
                           String topicKey, String evidenceKey) {}
@@ -90,8 +104,26 @@ class TeacherProfile {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Map<String, Object> profile(long user) {
+    public Map<String, Object> promptContext(long user) {
         var result = context(user);
+        if (!hasGroundedNotes(user)) {
+            for (String field : java.util.List.of("topic", "skill", "strength", "weakness", "review", "nextFocus"))
+                result.put(field, null);
+        }
+        return result;
+    }
+
+    private boolean hasGroundedNotes(long user) {
+        var summaries = db.queryForList("""
+                SELECT s.summary FROM teacher_profiles p JOIN teacher_sessions s
+                  ON s.user_id=p.user_id AND s.id=p.last_observation_session WHERE p.user_id=?
+                """, String.class, user);
+        return !summaries.isEmpty() && groundedSummary(summaries.get(0));
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Map<String, Object> profile(long user) {
+        var result = promptContext(user);
         result.put("levelHistory", db.query("""
                 SELECT h.skill, h.previous_level, h.new_level, h.changed_at,
                        latest.reason, latest.session_id, latest.turn_id, latest.source_turn_id, latest.check_id,
@@ -131,30 +163,18 @@ class TeacherProfile {
     }
 
     @Transactional
-    public void updateVoiceGoal(long user, String goal, long expectedVersion, String requestId) {
-        String key = uuid(requestId);
-        if (key == null) return;
-        var matches = db.query("""
-                SELECT t.id, t.session_id FROM teacher_turns t JOIN teacher_sessions s ON s.id=t.session_id
-                WHERE s.user_id=? AND t.input_request=? AND t.role='LEARNER' AND t.status='ACCEPTED'
-                LIMIT 2
-                """, (rs, row) -> new Evidence(rs.getString("session_id"), rs.getString("id"), null, null), user, key);
-        if (matches.size() == 1) {
-            var source = matches.get(0);
-            updateVoiceGoal(user, goal, expectedVersion, key, source.sessionId(), source.turnId());
-        }
-    }
-
-    @Transactional
-    public void updateVoiceGoal(long user, String goal, long expectedVersion, String requestId, String sessionId, String turnId) {
-        if (!validGoal(goal, expectedVersion, requestId) || goal.isBlank() || !lockOwner(user)) return;
+    public boolean updateVoiceGoal(long user, long expectedVersion, String requestId, String sessionId, String turnId) {
+        if (expectedVersion < 0 || uuid(requestId) == null || !lockOwner(user)) return false;
         String key = uuid(requestId);
         var accepted = db.queryForList("""
-                SELECT t.turn_text FROM teacher_turns t JOIN teacher_sessions s ON s.id=t.session_id
+                SELECT t.turn_text, s.role_context FROM teacher_turns t JOIN teacher_sessions s ON s.id=t.session_id
                 WHERE s.user_id=? AND s.id=? AND t.id=? AND t.input_request=?
                   AND t.role='LEARNER' AND t.status='ACCEPTED' AND s.ended_at IS NULL
-                """, String.class, user, sessionId, turnId, key);
-        if (!accepted.isEmpty() && explicitGoalIntent(accepted.get(0))) saveGoal(user, goal.strip(), expectedVersion, key, turnId);
+                """, user, sessionId, turnId, key);
+        if (accepted.isEmpty()) return false;
+        var source = accepted.get(0);
+        String requested = requestedGoal((String)source.get("turn_text"), !((String)source.get("role_context")).isBlank());
+        return requested != null && saveGoal(user, requested, expectedVersion, key, turnId) != null;
     }
 
     private GoalEdit saveGoal(long user, String goal, long expected, String requestId, String turnId) {
@@ -188,7 +208,7 @@ class TeacherProfile {
     }
 
     @Transactional
-    public void applySummary(long user, String sessionId, JsonNode observation) {
+    public void applySummary(long user, String sessionId, JsonNode observation, ReviewNotes notes) {
         if (!lockOwner(user)) return;
         var closed = db.query("""
                 SELECT ended_at, topic, skill, summary FROM teacher_sessions WHERE user_id=? AND id=?
@@ -210,17 +230,21 @@ class TeacherProfile {
         db.update("""
                 UPDATE teacher_sessions SET profile_applied=TRUE, skill=?, summary_search=? WHERE user_id=? AND id=?
                 """, skill, summarySearch(session.summary()), user, sessionId);
-        if (skills.isEmpty() && (observation == null || !observation.isObject())) return;
+        if (skills.isEmpty() && notes == null) return;
 
         ensureProfile(user);
+        boolean preserve = hasGroundedNotes(user);
         db.update("""
-                UPDATE teacher_profiles SET topic=COALESCE(?,topic), skill=COALESCE(?,skill),
-                    strength=COALESCE(?,strength), weakness=COALESCE(?,weakness), review=COALESCE(?,review),
-                    next_focus=COALESCE(?,next_focus), last_observation_at=?, last_observation_session=?
+                UPDATE teacher_profiles SET topic=COALESCE(?,CASE WHEN ? THEN topic END),
+                    skill=COALESCE(?,CASE WHEN ? THEN skill END),
+                    strength=COALESCE(?,CASE WHEN ? THEN strength END), weakness=COALESCE(?,CASE WHEN ? THEN weakness END),
+                    review=COALESCE(?,CASE WHEN ? THEN review END), next_focus=COALESCE(?,CASE WHEN ? THEN next_focus END),
+                    last_observation_at=?, last_observation_session=?
                 WHERE user_id=? AND (last_observation_at IS NULL OR last_observation_at < ?
                         OR (last_observation_at = ? AND last_observation_session < ?))
-                """, session.topic().isBlank() ? null : session.topic(), skill, field(observation, "strength", 300),
-                field(observation, "weakness", 300), field(observation, "review", 300), field(observation, "nextFocus", 300),
+                """, session.topic().isBlank() ? null : session.topic(), preserve, skill, preserve,
+                notes == null ? null : notes.strength(), preserve, notes == null ? null : notes.weakness(), preserve,
+                notes == null ? null : notes.review(), preserve, notes == null ? null : notes.nextFocus(), preserve,
                 session.endedAt(), sessionId, user, session.endedAt(), session.endedAt(), sessionId);
 
         String topicKey = evidenceKey(session.topic());
@@ -256,46 +280,54 @@ class TeacherProfile {
             var sources = db.queryForList("""
                     SELECT t.id, t.turn_text FROM teacher_checks c JOIN teacher_turns t ON t.id=c.source_turn
                     WHERE c.id=? AND c.session_id=? AND t.session_id=c.session_id
-                      AND c.status IN ('CORRECT','PARTIAL','INCORRECT') AND c.answer IS NOT NULL
+                      AND c.status='CORRECT' AND c.answer IS NOT NULL
                       AND t.role='TEACHER' AND t.status='PLAYED' AND t.language='en'
                     """, check, session);
             if (sources.isEmpty()) return null;
             var source = sources.get(0);
             String turn = (String) source.get("id");
             if (sourceTurn != null && !sourceTurn.equals(turn)) return null;
-            String key = evidenceKey((String) source.get("turn_text"));
-            return key == null ? null : new Observation(skill, proposed, context, reason, new Evidence(session, turn, null, check), key);
+            String sourceText = (String) source.get("turn_text");
+            String key = evidenceKey(sourceText);
+            if (key == null) return null;
+            return new Observation(skill, proposed, context, reason, new Evidence(session, turn, null, check), key);
         }
 
         String turnId = uuid(field(raw, "turnId", 36));
         String quote = field(raw, "quote", 300);
         if (turnId == null || quote == null || quote.length() < 5 || evidenceKey(quote) == null) return null;
-        if ((skill == Skill.FOUNDATION || skill == Skill.SPEAKING) && !reason.contains(quote)) return null;
+        boolean productive = skill == Skill.FOUNDATION || skill == Skill.SPEAKING;
+        if (productive && (!englishEvidence(quote) || HELP_REQUEST.matcher(quote).find() || !reason.contains(quote))) return null;
         var turns = db.queryForList("""
                 SELECT t.turn_text, s.id AS source_id
-                FROM teacher_turns t LEFT JOIN teacher_turns s ON s.id=? AND s.session_id=t.session_id
+                FROM teacher_turns t LEFT JOIN teacher_turns s ON s.session_id=t.session_id
                     AND s.turn_seq=t.turn_seq-1 AND s.role='TEACHER' AND s.status='PLAYED' AND s.language='en'
                 WHERE t.id=? AND t.session_id=? AND t.role='LEARNER' AND t.status='ACCEPTED'
-                """, sourceTurn, turnId, session);
+                """, turnId, session);
         if (turns.isEmpty()) return null;
         var turn = turns.get(0);
         String spoken = (String) turn.get("turn_text");
         if (spoken == null || !spoken.contains(quote)) return null;
-        if (skill == Skill.LISTENING && turn.get("source_id") == null) return null;
-        String key = evidenceKey(spoken);
+        boolean needsSource = skill == Skill.LISTENING || skill == Skill.INTERACTION;
+        if (needsSource && (sourceTurn == null || !sourceTurn.equals(turn.get("source_id")))) return null;
+        String key = evidenceKey(quote);
         if (key == null) return null;
         return new Observation(skill, proposed, context, reason,
-                new Evidence(session, turnId, skill == Skill.LISTENING ? sourceTurn : null, null), key);
+                new Evidence(session, turnId, needsSource ? sourceTurn : null, null), key);
     }
 
     private void considerLevel(long user, Skill skill) {
         String code = skill.name();
         String column = skill.levelColumn();
         String current = db.queryForObject("SELECT " + column + " FROM teacher_profiles WHERE user_id=?", String.class, user);
+        // New observations can only pair with sessions whose evidence was validated by Core.
+        String grounded = "EXISTS (SELECT 1 FROM teacher_sessions s WHERE s.id=o.session_id"
+                + " AND s.user_id=o.user_id AND s.summary LIKE '%\"evidenceVersion\":1%')";
         var anchor = db.query("""
-                SELECT * FROM teacher_skill_observations WHERE user_id=? AND skill=?
-                ORDER BY ended_at DESC, session_id DESC LIMIT 1
-                """, (rs, row) -> anchor(rs), user, code).get(0);
+                SELECT o.* FROM teacher_skill_observations o WHERE o.user_id=? AND o.skill=? AND %s
+                ORDER BY o.ended_at DESC, o.session_id DESC LIMIT 1
+                """.formatted(grounded), (rs, row) -> anchor(rs), user, code).stream().findFirst().orElse(null);
+        if (anchor == null) return;
         if (anchor.level().name().equals(current)) return;
         var last = db.query("""
                 SELECT o.* FROM teacher_level_history h JOIN teacher_skill_observations o
@@ -307,12 +339,15 @@ class TeacherProfile {
         String sql = """
                 SELECT o.session_id FROM teacher_skill_observations o
                 WHERE o.user_id=? AND o.skill=? AND o.observed_level=? AND o.context_code<>? AND o.evidence_key<>?
+                  AND %s
                   AND NOT EXISTS (SELECT 1 FROM teacher_skill_observations conflicting
                     WHERE conflicting.user_id=o.user_id AND conflicting.skill=o.skill
                       AND conflicting.observed_level<>o.observed_level
+                      AND %s
                       AND (conflicting.ended_at>o.ended_at OR
                           (conflicting.ended_at=o.ended_at AND conflicting.session_id>o.session_id)))
-                """;
+                """.formatted(grounded, grounded.replace("o.session_id", "conflicting.session_id")
+                        .replace("o.user_id", "conflicting.user_id"));
         var args = new ArrayList<Object>();
         args.addAll(java.util.List.of(user, code, anchor.level().name(), anchor.context(), anchor.evidenceKey()));
         if (anchor.topicKey() != null) {
@@ -372,12 +407,36 @@ class TeacherProfile {
                 && version >= 0 && uuid(requestId) != null;
     }
 
-    private static boolean explicitGoalIntent(String text) {
-        if (text == null) return false;
-        String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).strip().toLowerCase(Locale.ROOT)
-                .replace('’', '\'');
-        var intent = GOAL_INTENT.matcher(normalized);
-        return intent.find() && !GOAL_NEGATION.matcher(normalized.substring(intent.end())).find();
+    static String requestedGoal(String text, boolean inRole) {
+        if (text == null) return null;
+        var sentences = BreakIterator.getSentenceInstance(Locale.ENGLISH);
+        sentences.setText(text);
+        String goal = null;
+        for (int start = sentences.first(), end = sentences.next(); end != BreakIterator.DONE; start = end, end = sentences.next()) {
+            String sentence = text.substring(start, end).strip();
+            if (sentence.endsWith("?")) continue;
+            var intent = GOAL_INTENT.matcher(sentence);
+            if (!intent.find()) continue;
+            if ((inRole || intent.group().strip().equalsIgnoreCase("my goal is"))
+                    && !LEARNING_SCOPE.matcher(sentence).find()) continue;
+            String remaining = normalizeGoal(sentence.substring(intent.end()));
+            if (remaining.isBlank() || remaining.length() > 500 || remaining.codePoints().anyMatch(Character::isISOControl)
+                    || GOAL_NEGATION.matcher(remaining.replace('’', '\'')).find()) return null;
+            goal = remaining;
+        }
+        return goal;
+    }
+
+    private static String normalizeGoal(String text) {
+        return Normalizer.normalize(text, Normalizer.Form.NFKC).strip().replaceFirst("[.!?]+$", "").strip();
+    }
+
+    static boolean englishEvidence(String quote) {
+        return quote != null && quote.split("\\s+").length >= 2 && ENGLISH_SIGNAL.matcher(quote).find();
+    }
+
+    private boolean groundedSummary(String summary) {
+        return summary != null && json.readTree(summary).path("evidenceVersion").asInt() == 1;
     }
 
     private static String field(JsonNode node, String key, int limit) {

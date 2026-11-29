@@ -68,19 +68,19 @@ class TeacherProfileHistoryIntegrationTest {
         String open = session(owner, id(), null, "Interview", null);
         String temporaryRequest = id();
         String temporaryTurn = learner(open, 1, "Let's talk about travel now.", temporaryRequest);
-        profiles.updateVoiceGoal(owner.getId(), "Travel", 1, temporaryRequest, open, temporaryTurn);
+        profiles.updateVoiceGoal(owner.getId(), 1, temporaryRequest, open, temporaryTurn);
         String deniedRequest = id();
         String deniedTurn = learner(open, 2, "Going forward, please don't change my learning goal.", deniedRequest);
-        profiles.updateVoiceGoal(owner.getId(), "Travel", 1, deniedRequest, open, deniedTurn);
+        profiles.updateVoiceGoal(owner.getId(), 1, deniedRequest, open, deniedTurn);
         assertThat(profiles.context(owner.getId())).containsEntry("goal", "Practice with customers").containsEntry("goalVersion", 1L);
 
         String accepted = learner(open, 3, "Từ nay tôi muốn tập phỏng vấn.", id());
         String voiceRequest = db.queryForObject("SELECT input_request FROM teacher_turns WHERE id=?", String.class, accepted);
-        profiles.updateVoiceGoal(owner.getId(), "Job interviews", 1, voiceRequest, open, accepted);
-        profiles.updateVoiceGoal(owner.getId(), "Unrelated stale instruction", 1, voiceRequest, open, accepted);
+        profiles.updateVoiceGoal(owner.getId(), 1, voiceRequest, open, accepted);
+        profiles.updateVoiceGoal(owner.getId(), 1, voiceRequest, open, accepted);
         assertThat(db.queryForObject("SELECT source_turn_id FROM teacher_goal_requests WHERE user_id=? AND request_id=?",
                 String.class, owner.getId(), voiceRequest)).isEqualTo(accepted);
-        assertThat(profiles.context(owner.getId())).containsEntry("goal", "Job interviews").containsEntry("goalVersion", 2L);
+        assertThat(profiles.context(owner.getId())).containsEntry("goal", "tập phỏng vấn").containsEntry("goalVersion", 2L);
         assertThat(profiles.context(stranger.getId())).containsEntry("goal", "").containsEntry("goalVersion", 0L);
         mvc.perform(put(API + "/profile/goal").with(user(DictaLabPrincipal.from(owner))).with(csrf())
                         .contentType(APPLICATION_JSON).content(request))
@@ -108,6 +108,73 @@ class TeacherProfileHistoryIntegrationTest {
     }
 
     @Test
+    void onlyAnExplicitLearningGoalSurvivesRolePlayAndAdjacentSentences() {
+        assertThat(TeacherProfile.requestedGoal("My goal is to approve the budget.", true)).isNull();
+        assertThat(TeacherProfile.requestedGoal("From now on I want to practise surgery.", true)).isNull();
+        assertThat(TeacherProfile.requestedGoal("From now on I want to buy a train ticket.", false)).isNull();
+        assertThat(TeacherProfile.requestedGoal("I'd like to change my learning goal to understanding fast clients. " +
+                "Let's start with a call.", true)).isEqualTo("understanding fast clients");
+        assertThat(TeacherProfile.requestedGoal("My learning goal is not to change subjects.", true)).isNull();
+        assertThat(TeacherProfile.requestedGoal("Great idea! From now on I want to practice interviews.", false))
+                .isEqualTo("practice interviews");
+    }
+
+    @Test
+    void wrongChecksAndVietnameseHelpCannotBecomeConfidentSpeakingOrListening() throws Exception {
+        for (int i = 0; i < 2; i++) {
+            String context = i == 0 ? "TRAVEL" : "WORK";
+            String source = session(owner, id(), BASE_TIME.plusHours(i), context, null);
+            String played = turn(source, 1, "TEACHER", "PLAYED", i == 0 ? "Board at three." : "It starts on Wednesday.", "en", null);
+            String wrong = check(source, played, "INCORRECT", "Wrong");
+            summarize(source, evidence("LISTENING", "CONFIDENT", context, Map.of("checkId", wrong)));
+            assertThat(countObservations(source)).isZero();
+            String help = i == 0 ? "Em chua hieu." : "Em chưa biết nói thế nào.";
+            String other = speaking(3+i, context, context, "CONFIDENT", help, null, false);
+            summarize(other, speakingObservation(other, context, "CONFIDENT", help, ""));
+            assertThat(countObservations(other)).isZero();
+        }
+        expectLevel("LISTENING", "UNASSESSED", 0);
+        expectLevel("SPEAKING", "UNASSESSED", 0);
+    }
+
+    @Test
+    void legacyNotesStayInHistoryAndCannotLeakIntoSubsequentGroundedPrompts() {
+        putProfileWithLegacyNotes();
+        assertThat(profiles.context(owner.getId())).containsEntry("weakness", "old unsupported advice");
+        assertThat(profiles.promptContext(owner.getId()).get("weakness")).isNull();
+        String fresh = session(owner, id(), BASE_TIME.plusHours(1), "Travel", null);
+        db.update("UPDATE teacher_sessions SET summary=? WHERE id=?", "{\"evidenceVersion\":1}", fresh);
+        profiles.applySummary(owner.getId(), fresh, json.createObjectNode(), new TeacherProfile.ReviewNotes(
+                null, null, null, "Confirm the flight date."));
+        assertThat(profiles.promptContext(owner.getId())).containsEntry("nextFocus", "Confirm the flight date.")
+                .containsEntry("weakness", null);
+
+        String later = session(owner, id(), BASE_TIME.plusHours(2), "Travel", null);
+        db.update("UPDATE teacher_sessions SET summary=? WHERE id=?", "{\"evidenceVersion\":1}", later);
+        profiles.applySummary(owner.getId(), later, json.createObjectNode(), new TeacherProfile.ReviewNotes(
+                "You confirmed the time.", null, null, null));
+        assertThat(profiles.promptContext(owner.getId())).containsEntry("nextFocus", "Confirm the flight date.")
+                .containsEntry("strength", "You confirmed the time.").containsEntry("weakness", null);
+    }
+
+    @Test
+    void historicalUnverifiedObservationCannotSupportANewLevelChange() throws Exception {
+        String legacy = speaking(1, "Travel", "TRAVEL", "DEVELOPING", "I booked the train early.", null, true);
+        db.update("UPDATE teacher_sessions SET summary=? WHERE id=?", "{}", legacy);
+        speaking(2, "Work", "WORK", "DEVELOPING", "I explained the delay clearly.", null, true);
+        expectLevel("SPEAKING", "UNASSESSED", 0);
+        speaking(3, "Interview", "JOB_INTERVIEW", "DEVELOPING", "I managed a small team.", null, true);
+        expectLevel("SPEAKING", "DEVELOPING", 1);
+    }
+
+    private void putProfileWithLegacyNotes() {
+        String old = session(owner, id(), BASE_TIME, "Travel", null);
+        db.update("UPDATE teacher_sessions SET summary='{}' WHERE id=?", old);
+        db.update("INSERT INTO teacher_profiles(user_id,weakness,last_observation_session,last_observation_at) VALUES (?,?,?,?)",
+                owner.getId(), "old unsupported advice", old, BASE_TIME);
+    }
+
+    @Test
     void requiresDistinctContextsAndCurrentEvidenceAndHandlesLateSummariesOnce() throws Exception {
         String cafe = speaking(1, "Cafe", "DAILY_LIFE", "DEVELOPING",
                 "I order coffee every morning.", "Earlier focus", false);
@@ -121,7 +188,7 @@ class TeacherProfileHistoryIntegrationTest {
                 "I can explain why I changed careers.", "Prepare a short example", false);
         var correct = speakingObservation(interview, "JOB_INTERVIEW", "DEVELOPING",
                 "I can explain why I changed careers.", "Prepare a short example");
-        profiles.applySummary(stranger.getId(), interview, correct);
+        profiles.applySummary(stranger.getId(), interview, correct, null);
         expectLevel("SPEAKING", "UNASSESSED", 0);
         summarize(interview, correct);
         summarize(interview, correct);
@@ -303,7 +370,15 @@ class TeacherProfileHistoryIntegrationTest {
     }
 
     private void summarize(String session, tools.jackson.databind.JsonNode observation) {
-        profiles.applySummary(owner.getId(), session, observation);
+        String focus = observation.path("nextFocus").asText("");
+        var saved = db.queryForList("SELECT summary FROM teacher_sessions WHERE id=?", String.class, session);
+        if (!saved.isEmpty()) {
+            var grounded = saved.get(0) == null ? json.createObjectNode()
+                    : (tools.jackson.databind.node.ObjectNode) json.readTree(saved.get(0));
+            db.update("UPDATE teacher_sessions SET summary=? WHERE id=?", grounded.put("evidenceVersion", 1).toString(), session);
+        }
+        profiles.applySummary(owner.getId(), session, observation, focus.isBlank() ? null :
+                new TeacherProfile.ReviewNotes(null, null, null, focus));
     }
 
     private int countObservations(String session) {
