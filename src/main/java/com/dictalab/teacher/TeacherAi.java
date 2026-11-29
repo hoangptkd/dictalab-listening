@@ -25,9 +25,9 @@ class TeacherAi {
         return platform.teacherTranscribe(wav);
     }
 
-    byte[] speak(long owner, String text, String language) {
+    byte[] speak(long owner, String text, String language, String voice) {
         budget.reserve(owner, true);
-        return platform.teacherSpeech(text, language);
+        return platform.teacherSpeech(text, language, voice);
     }
 
     JsonNode reply(long owner, boolean teacher, Map<String, Object> context) {

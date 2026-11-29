@@ -56,9 +56,10 @@ public class TeacherController {
     }
 
     @PostMapping(value = "/sessions/{session}/turns/{turn}/speech", produces = "audio/wav")
-    ResponseEntity<byte[]> speech(@AuthenticationPrincipal DictaLabPrincipal user, @PathVariable UUID session, @PathVariable UUID turn) {
+    ResponseEntity<byte[]> speech(@AuthenticationPrincipal DictaLabPrincipal user, @PathVariable UUID session,
+            @PathVariable UUID turn, @RequestParam(required = false) String voice) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(WAV)
-                .body(sessions().speech(user.id(), session.toString(), turn.toString()));
+                .body(sessions().speech(user.id(), session.toString(), turn.toString(), voice));
     }
 
     @PostMapping("/sessions/{session}/turns/{turn}/played")

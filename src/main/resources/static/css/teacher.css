@@ -78,6 +78,10 @@
 .teacher-view :is(h2, h3) { margin: 0; letter-spacing: -.02em; }
 .teacher-view h2 { font: 700 clamp(1.35rem, 3vw, 1.75rem)/1.18 var(--display); }
 .teacher-view h3 { font-size: 1.075rem; }
+.teacher-view .teacher-voice-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 18px; }
+.teacher-view .teacher-voice-picker select { width: auto; max-width: 100%; }
+.teacher-view .teacher-voice-picker button { min-width: 78px; }
+.teacher-view .teacher-voice-picker p { flex-basis: 100%; margin: 0; }
 .teacher-view .teacher-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .teacher-view .teacher-mode { display: flex; flex-direction: column; align-items: start; gap: 10px; }
 .teacher-view .teacher-mode p { margin: 0 0 4px; }
@@ -106,6 +110,7 @@
 
 .teacher-live { max-width: 740px; margin-inline: auto; }
 .teacher-live-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.teacher-live-header .teacher-hint { margin: 4px 0 0; }
 .teacher-live-header .text-button { color: #8f2a1c; }
 .teacher-voice {
     display: grid;
@@ -187,4 +192,8 @@
     .teacher-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .teacher-view .teacher-heading { column-gap: 100%; }
     .teacher-voice { min-height: 190px; }
+}
+
+@media (max-width: 420px) {
+    .teacher-voice-picker label { flex-basis: 100%; }
 }

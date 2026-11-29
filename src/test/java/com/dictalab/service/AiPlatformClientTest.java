@@ -50,6 +50,27 @@ class AiPlatformClientTest {
     }
     @AfterEach void cleanup() { client.stopShadows(); server.stop(0); }
 
+    @Test void teacherSpeechForwardsTheSelectedAliasAndOmitsItForOldClients() {
+        var remote = new AiPlatformClient(json, new AiPlatformProperties("http://127.0.0.1:" + server.getAddress().getPort(),
+                "t".repeat(40), "gemini", 5, "legacy", "legacy", "legacy", Set.of()), new SimpleMeterRegistry());
+        byte[] audio = {1, 2, 3};
+        server.createContext("/v1/teacher/text-to-speech", exchange -> {
+            calls.incrementAndGet();
+            assertThat(exchange.getRequestHeaders().getFirst("X-Service-Token")).isEqualTo("t".repeat(40));
+            input = json.readTree(exchange.getRequestBody().readAllBytes());
+            exchange.getResponseHeaders().add("Content-Type", "audio/wav");
+            exchange.sendResponseHeaders(200, audio.length);
+            try (var output = exchange.getResponseBody()) { output.write(audio); }
+        });
+        try {
+            assertThat(remote.teacherSpeech("At nine.", "en", "gemma")).isEqualTo(audio);
+            assertThat(input).isEqualTo(json.valueToTree(Map.of("text", "At nine.", "language", "en", "voice", "gemma")));
+            assertThat(remote.teacherSpeech("At nine.", "en", null)).isEqualTo(audio);
+            assertThat(input).isEqualTo(json.valueToTree(Map.of("text", "At nine.", "language", "en")));
+            assertThat(calls.get()).isEqualTo(2);
+        } finally { remote.stopShadows(); }
+    }
+
     @Test void scenarioEvaluationUsesAuthenticatedBoundedTransportAndNeverRetriesRejectedPost() {
         var remote = new AiPlatformClient(json, new AiPlatformProperties("http://127.0.0.1:" + server.getAddress().getPort(),
                 "t".repeat(40), "gemini", 5, "legacy", "legacy", "legacy", Set.of()), new SimpleMeterRegistry());

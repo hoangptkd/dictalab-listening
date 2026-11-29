@@ -5,6 +5,8 @@ import com.dictalab.repository.AppUserRepository;
 import com.dictalab.security.DictaLabPrincipal;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -49,7 +51,7 @@ class TeacherVoiceIntegrationTest {
         owner = users.save(new AppUser(id() + "@teacher.test", "Voice fixture", "unused", Instant.now()));
         stranger = users.save(new AppUser(id() + "@teacher.test", "Other voice fixture", "unused", Instant.now()));
         when(ai.transcribe(eq(owner.getId()), any())).thenReturn("Where should I wait?");
-        when(ai.speak(eq(owner.getId()), anyString(), anyString())).thenReturn(wav());
+        when(ai.speak(eq(owner.getId()), anyString(), anyString(), nullable(String.class))).thenReturn(wav());
     }
 
     @Test void exactPlayedTurnOpensPrivateCheckAndMcqIsIdempotent() throws Exception {
@@ -220,6 +222,28 @@ class TeacherVoiceIntegrationTest {
         org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
                 () -> TeacherController.validateWav(broken));
         verifyNoInteractions(ai);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"TEACHER", "FREE"})
+    void selectedSpeechVoiceRespectsOwnershipAndDoesNotConsumeATurnOnInvalidInput(String mode) throws Exception {
+        when(ai.reply(eq(owner.getId()), eq("TEACHER".equals(mode)), anyMap())).thenReturn(
+                json.valueToTree(Map.of("spokenText", SOURCE, "language", "en")));
+        var opening = start(mode);
+        var base = PATH + "/" + as(opening, "sessionId");
+        var speech = base + "/turns/" + as(opening, "turnId") + "/speech";
+        mvc.perform(post(speech).queryParam("voice", "gemma").with(user(DictaLabPrincipal.from(stranger))).with(csrf()))
+                .andExpect(status().isNotFound());
+        mvc.perform(post(speech).queryParam("voice", "gemma").with(user(DictaLabPrincipal.from(owner))))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(speech).queryParam("voice", "unknown").with(user(DictaLabPrincipal.from(owner))).with(csrf()))
+                .andExpect(status().isBadRequest());
+        verify(ai, never()).speak(anyLong(), anyString(), anyString(), nullable(String.class));
+        assertThat(sessions.state(owner.getId(), as(opening, "sessionId")).phase()).isEqualTo("SPEECH_READY");
+
+        mvc.perform(post(speech).queryParam("voice", "gemma").with(user(DictaLabPrincipal.from(owner))).with(csrf()))
+                .andExpect(status().isOk()).andExpect(content().bytes(wav())).andExpect(header().string("Cache-Control", "no-store"));
+        verify(ai).speak(owner.getId(), SOURCE, "en", "gemma");
     }
 
     private JsonNode check(String kind) {

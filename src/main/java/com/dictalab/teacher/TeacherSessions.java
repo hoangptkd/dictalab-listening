@@ -27,6 +27,8 @@ import java.util.function.Supplier;
 class TeacherSessions {
     private static final String PREPARING = "PREPARING", READY = "SPEECH_READY", PLAYING = "PLAYING",
             LEARNER = "LEARNER", CHECK = "CHECK", GRADING = "GRADING", CLOSED = "CLOSED";
+    private static final Set<String> SPEECH_VOICES = Set.of(
+            "skylar", "daniel", "gemma", "archie", "jacqueline", "kyle", "victoria", "george");
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final TeacherAi ai;
@@ -151,10 +153,11 @@ class TeacherSessions {
         return state(user, id);
     }
 
-    byte[] speech(long user, String sessionId, String turnId) {
+    byte[] speech(long user, String sessionId, String turnId, String voice) {
         var draft = transaction(() -> {
             var session = lock(user, sessionId);
             requireTurn(session, turnId);
+            if (voice != null && !SPEECH_VOICES.contains(voice)) throw invalid();
             require(session, READY);
             var turn = first("SELECT turn_text,language FROM teacher_turns WHERE session_id=? AND id=?", sessionId, turnId);
             phase(sessionId, PLAYING);
@@ -163,7 +166,7 @@ class TeacherSessions {
         });
         byte[] wav;
         try {
-            wav = ai.speak(user, str(draft, "turn_text"), str(draft, "language"));
+            wav = ai.speak(user, str(draft, "turn_text"), str(draft, "language"), voice);
         } catch (RuntimeException failure) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Chưa tạo được giọng nói.");
         }

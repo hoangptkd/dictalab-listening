@@ -25,6 +25,147 @@ function feed(vad, frame, count, manual) {
     return result;
 }
 
+function teacherPage(preferences = new Map(), speechStatus) {
+    function node() {
+        const listeners = new Map();
+        return {
+            dataset: {}, classList: {toggle() {}}, textContent: '', focus() {},
+            addEventListener(type, listener) { listeners.set(type, listener); },
+            dispatch(type, event) { return listeners.get(type)?.(event); },
+            querySelectorAll: () => [],
+            replaceChildren() { this.innerHTML = ''; }
+        };
+    }
+    const nodes = new Map();
+    function element(selector) {
+        if (!nodes.has(selector)) nodes.set(selector, node());
+        return nodes.get(selector);
+    }
+    const root = element('#teacher-content');
+    root.querySelector = element;
+    element('#teacher-start-free').elements = {topic: {...node(), value: 'Travel'}, customTopic: node()};
+    const requests = [];
+    const previews = [];
+    const {context, sources, finished} = speaker();
+    finished(10);
+    Object.assign(context, {
+        audioWorklet: {addModule: async () => {}}, addEventListener() {}, resume: async () => {}, close: async () => {},
+        decodeAudioData: async () => ({duration: 1, length: 1})
+    });
+    class Sample {
+        constructor(url) {
+            Object.assign(this, node(), {url});
+            previews.push(this);
+        }
+        play() { return Promise.resolve(); }
+        pause() { this.paused = true; }
+        removeAttribute() {}
+        load() {}
+    }
+    const window = {
+        AudioContext: function () { return context; }, AudioWorkletNode: function () {},
+        localStorage: {getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, String(value))},
+        DictaLabListeningBridge: {
+            stopRecordedAudio() {},
+            async api(url, options) {
+                requests.push({url, options});
+                if (url.endsWith('/availability')) return {enabled: true};
+                if (url.endsWith('/sessions')) return {sessionId: 'one', turnId: 'first', phase: 'SPEECH_READY'};
+                if (url.endsWith('/played')) return {sessionId: 'one', turnId: 'second', phase: 'SPEECH_READY'};
+                if (speechStatus && url.includes('/speech?')) throw Object.assign(new Error('speech failed'), {status: speechStatus});
+                return new ArrayBuffer(0);
+            }
+        },
+        ...node()
+    };
+    const mediaDevices = {calls: 0, async getUserMedia() {
+        this.calls++;
+        return {getAudioTracks: () => [], getTracks: () => []};
+    }};
+    vm.runInNewContext(teacherSource, {
+        window, document: {...node(), querySelector: element, visibilityState: 'visible'}, Audio: Sample,
+        AudioContext: window.AudioContext, navigator: {mediaDevices}, AbortController, crypto: {randomUUID: () => 'request'},
+        setTimeout: callback => queueMicrotask(callback), setInterval() {}, clearTimeout() {}, clearInterval() {}
+    });
+    return {...window.DictaLabTeacher, root, element, previews, sources, requests, mediaDevices, window};
+}
+
+test('voice preview plays only the selected static sample and stops on choice changes and navigation', async () => {
+    const preferences = new Map([['dictalab.teacher.voice', 'unrecognized'], ['dictalab.teacher.voice-rotation', '99']]);
+    const page = teacherPage(preferences);
+    await page.show();
+    assert.match(page.root.innerHTML, /label="Anh–Mỹ"[^]*Skylar[^]*Daniel[^]*Jacqueline[^]*Kyle[^]*<\/optgroup>/);
+    assert.match(page.root.innerHTML, /label="Anh–Anh"[^]*Gemma[^]*Archie[^]*Victoria[^]*George[^]*<\/optgroup>/);
+    const choice = page.element('#teacher-voice-choice');
+    const button = page.element('#teacher-preview-voice');
+    const status = page.element('#teacher-preview-status');
+    assert.equal(choice.value, '');
+    assert.match(page.element('#teacher-next-voice').textContent, /Skylar \(Anh–Mỹ\)/);
+    await button.dispatch('click');
+    assert.equal(page.previews[0].url, '/audio/teacher-voices/skylar.mp3');
+    choice.value = 'gemma';
+    choice.dispatch('change');
+    assert.equal(page.previews[0].paused, true);
+    assert.equal(button.textContent, 'Nghe thử');
+    await button.dispatch('click');
+    assert.equal(page.previews[1].url, '/audio/teacher-voices/gemma.mp3');
+    page.previews[0].dispatch('error');
+    assert.equal(button.textContent, 'Dừng nghe');
+    page.previews[1].dispatch('error');
+    assert.match(status.textContent, /Không phát được giọng mẫu/);
+    await button.dispatch('click');
+    page.window.dispatch('pagehide');
+    assert.equal(page.previews[2].paused, true);
+    assert.equal(page.mediaDevices.calls, 0);
+    assert.deepEqual(page.requests.map(call => call.url), ['/api/v1/teacher/availability']);
+    const reloaded = teacherPage(preferences);
+    await reloaded.show();
+    assert.equal(reloaded.element('#teacher-voice-choice').value, 'gemma');
+});
+
+test('auto rotation alternates accents across modes and preserves one voice for the live session', async () => {
+    const preferences = new Map();
+    const page = teacherPage(preferences);
+    await page.show();
+    await page.element('#teacher-preview-voice').dispatch('click');
+    await page.element('#teacher-start-guided').dispatch('click');
+    assert.equal(page.previews[0].paused, true);
+    assert.match(page.root.innerHTML, /Skylar \(Anh–Mỹ\)/);
+    page.sources[0].onended();
+    await new Promise(resolve => setImmediate(resolve));
+    const urls = page.requests.filter(call => call.url.includes('/speech?')).map(call => {
+        assert.equal(call.options.method, 'POST');
+        return call.url;
+    });
+    assert.deepEqual(urls, [
+        '/api/v1/teacher/sessions/one/turns/first/speech?voice=skylar',
+        '/api/v1/teacher/sessions/one/turns/second/speech?voice=skylar'
+    ]);
+    page.leave();
+    const reloaded = teacherPage(preferences);
+    await reloaded.show();
+    assert.match(reloaded.element('#teacher-next-voice').textContent, /Gemma \(Anh–Anh\)/);
+    reloaded.element('#teacher-start-free').dispatch('submit', {preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(reloaded.root.innerHTML, /Gemma \(Anh–Anh\)/);
+    assert.equal(reloaded.requests.find(call => call.options.body?.mode === 'FREE').options.body.topic, 'Travel');
+    assert.ok(reloaded.requests.some(call => call.url.endsWith('/speech?voice=gemma')));
+    reloaded.leave();
+});
+
+test('unavailable named voice leaves the existing skip and end controls available', async () => {
+    const preferences = new Map([['dictalab.teacher.voice', 'victoria']]);
+    const page = teacherPage(preferences, 503);
+    await page.show();
+    await page.element('#teacher-start-guided').dispatch('click');
+    assert.match(page.root.innerHTML, /Victoria \(Anh–Anh\)/);
+    assert.match(page.element('#teacher-live-error').textContent, /Dịch vụ giọng nói đang tạm gián đoạn/);
+    assert.equal(page.element('#teacher-abandon').hidden, false);
+    assert.ok(page.requests.some(call => call.url.endsWith('/speech?voice=victoria')));
+    assert.equal(preferences.has('dictalab.teacher.voice-rotation'), false);
+    page.leave();
+});
+
 test('auto waits for speech and does not send during a hesitation', () => {
     const vad = makeVad();
     assert.equal(feed(vad, silence, 300).shouldSubmit, false);

@@ -83,9 +83,11 @@ public class AiPlatformClient {
         return text.asText().strip();
     }
 
-    public byte[] teacherSpeech(String text, String language) {
+    public byte[] teacherSpeech(String text, String language, String voice) {
+        var payload = json.createObjectNode().put("text", text).put("language", language);
+        if (voice != null) payload.put("voice", voice);
         return teacherAudioRequest("/v1/teacher/text-to-speech", "application/json",
-                json.writeValueAsBytes(Map.of("text", text, "language", language)), "audio/wav", 3_000_000);
+                json.writeValueAsBytes(payload), "audio/wav", 3_000_000);
     }
 
     private byte[] teacherAudioRequest(String path, String type, byte[] bytes, String output, int limit) {

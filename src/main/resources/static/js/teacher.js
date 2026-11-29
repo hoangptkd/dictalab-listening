@@ -113,17 +113,37 @@
         INDEPENDENT: "Tự chủ", CONFIDENT: "Tự tin"};
     const topics = ["Daily Life", "Work", "Travel", "Job Interview"];
     const topicNames = {"Daily Life": "Đời sống", Work: "Công việc", Travel: "Du lịch", "Job Interview": "Phỏng vấn"};
+    const accents = {US: "Anh–Mỹ", UK: "Anh–Anh"};
+    const voices = [
+        {alias: "skylar", name: "Skylar", accent: "US"},
+        {alias: "gemma", name: "Gemma", accent: "UK"},
+        {alias: "daniel", name: "Daniel", accent: "US"},
+        {alias: "archie", name: "Archie", accent: "UK"},
+        {alias: "jacqueline", name: "Jacqueline", accent: "US"},
+        {alias: "victoria", name: "Victoria", accent: "UK"},
+        {alias: "kyle", name: "Kyle", accent: "US"},
+        {alias: "george", name: "George", accent: "UK"}
+    ];
+    const voiceChoiceKey = "dictalab.teacher.voice";
+    const voiceRotationKey = "dictalab.teacher.voice-rotation";
     const outcomes = {CORRECT: "Đúng", PARTIAL: "Đúng một phần", INCORRECT: "Chưa đúng", UNGRADED: "Chưa chấm được"};
     const formatDate = new Intl.DateTimeFormat("vi-VN", {dateStyle: "medium", timeStyle: "short"});
     let availability;
     let currentView;
     let live;
     let lastView;
+    let voicePreview;
+    const savedVoice = readVoiceSetting(voiceChoiceKey);
+    let preferredVoice = voices.find(voice => voice.alias === savedVoice);
+    const savedRotation = Number(readVoiceSetting(voiceRotationKey));
+    let rotationIndex = Number.isInteger(savedRotation) && voices[savedRotation] ? savedRotation : 0;
 
     const escape = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
     const lookup = (map, value, fallback = "") => Object.hasOwn(map, value) ? map[value] : fallback;
     const modeLabel = mode => mode === "FREE" ? "Free Conversation" : "AI Teacher";
+    const voiceLabel = voice => `${voice.name} (${accents[voice.accent]})`;
+    const nextVoice = () => preferredVoice || voices[rotationIndex];
     const dateLabel = value => value && Number.isFinite(Date.parse(value)) ? formatDate.format(new Date(value)) : "";
     const acceptedClick = event => event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
     const api = (path, options = {}) => bridge().api(apiRoot + path, {cache: "no-store", ...options});
@@ -132,6 +152,47 @@
     const current = session => live === session;
     const see = (params = {}) => bridge().navigate("teacher", params);
     const visible = () => document.visibilityState !== "hidden";
+
+    function readVoiceSetting(key) {
+        try { return window.localStorage.getItem(key); }
+        catch { return null; }
+    }
+
+    function storeVoiceSetting(key, value) {
+        try { window.localStorage.setItem(key, value); }
+        catch {}
+    }
+
+    function stopVoicePreview() {
+        if (!voicePreview) return;
+        const {audio, button} = voicePreview;
+        voicePreview = null;
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+        button.textContent = "Nghe thử";
+    }
+
+    async function toggleVoicePreview(button, status) {
+        status.textContent = "";
+        if (voicePreview) {
+            stopVoicePreview();
+            return;
+        }
+        const audio = new Audio(`/audio/teacher-voices/${nextVoice().alias}.mp3`);
+        const preview = {audio, button};
+        voicePreview = preview;
+        button.textContent = "Dừng nghe";
+        const finish = failed => {
+            if (voicePreview !== preview) return;
+            stopVoicePreview();
+            if (failed) status.textContent = "Không phát được giọng mẫu. Bạn có thể thử lại.";
+        };
+        audio.addEventListener("ended", () => finish(false), {once: true});
+        audio.addEventListener("error", () => finish(true), {once: true});
+        try { await audio.play(); }
+        catch { finish(true); }
+    }
 
     function refreshNavigation(signedIn) {
         availability = null;
@@ -175,6 +236,7 @@
     }
 
     function leave() {
+        stopVoicePreview();
         currentView?.abort();
         currentView = null;
         if (live) {
@@ -228,6 +290,19 @@
     function renderLobby() {
         root.innerHTML = `
             <p class="teacher-intro">Luyện nói tiếng Anh theo lượt. Bạn nghe hết lời AI rồi trả lời qua mic.</p>
+            <div class="teacher-voice-picker">
+                <label for="teacher-voice-choice">Giọng AI</label>
+                <select id="teacher-voice-choice" aria-describedby="teacher-next-voice">
+                    <option value="">Luân phiên mỗi buổi</option>
+                    ${Object.entries(accents).map(([accent, label]) => `<optgroup label="${label}">
+                        ${voices.filter(voice => voice.accent === accent).map(voice =>
+                            `<option value="${voice.alias}">${voice.name}</option>`).join("")}
+                    </optgroup>`).join("")}
+                </select>
+                <button type="button" class="text-button" id="teacher-preview-voice" aria-describedby="teacher-next-voice">Nghe thử</button>
+                <p class="teacher-hint" id="teacher-next-voice"></p>
+                <p class="teacher-error" id="teacher-preview-status" role="status"></p>
+            </div>
             <div class="teacher-modes">
                 <section class="teacher-panel teacher-mode">
                     <h2>AI Teacher</h2>
@@ -249,6 +324,21 @@
                 </form>
             </div>
             <p class="teacher-hint">Âm thanh được xử lý khi luyện nói. Nội dung đã nhận dạng có thể được lưu trong lịch sử của bạn.</p>`;
+        const choice = root.querySelector("#teacher-voice-choice");
+        const next = root.querySelector("#teacher-next-voice");
+        const preview = root.querySelector("#teacher-preview-voice");
+        const previewStatus = root.querySelector("#teacher-preview-status");
+        const showVoice = () => { next.textContent = `Buổi tiếp theo · ${voiceLabel(nextVoice())}`; };
+        choice.value = preferredVoice?.alias || "";
+        showVoice();
+        choice.addEventListener("change", () => {
+            stopVoicePreview();
+            previewStatus.textContent = "";
+            preferredVoice = voices.find(voice => voice.alias === choice.value);
+            storeVoiceSetting(voiceChoiceKey, preferredVoice?.alias || "");
+            showVoice();
+        });
+        preview.addEventListener("click", () => toggleVoicePreview(preview, previewStatus));
         root.querySelector("#teacher-start-guided").addEventListener("click", () => start("TEACHER"));
         const free = root.querySelector("#teacher-start-free");
         free.elements.topic.addEventListener("change", () => {
@@ -267,9 +357,12 @@
 
     function mountLive(session, mode) {
         root.innerHTML = `
-            <section class="teacher-panel teacher-live" aria-labelledby="teacher-live-mode">
+            <section class="teacher-panel teacher-live" aria-labelledby="teacher-live-mode" aria-describedby="teacher-live-voice">
                 <header class="teacher-live-header">
-                    <h2 id="teacher-live-mode">${modeLabel(mode)}</h2>
+                    <div>
+                        <h2 id="teacher-live-mode">${modeLabel(mode)}</h2>
+                        <p class="teacher-hint" id="teacher-live-voice">Giọng AI · ${voiceLabel(session.voice)}</p>
+                    </div>
                     <button id="teacher-end" type="button" class="text-button">Kết thúc buổi</button>
                 </header>
                 <div class="teacher-voice" id="teacher-voice">
@@ -320,9 +413,11 @@
 
     async function start(mode, topic) {
         if (live) return;
+        stopVoicePreview();
         bridge().stopRecordedAudio();
         window.speechSynthesis?.cancel();
-        const session = {request: new AbortController(), busy: true, phase: "CONNECTING"};
+        const rotatesVoice = !preferredVoice;
+        const session = {request: new AbortController(), busy: true, phase: "CONNECTING", voice: nextVoice()};
         live = session;
         mountLive(session, mode);
         try {
@@ -380,6 +475,10 @@
             if (!current(session)) {
                 await closeRemotely(session).catch(() => {});
                 return;
+            }
+            if (rotatesVoice) {
+                rotationIndex = (rotationIndex + 1) % voices.length;
+                storeVoiceSetting(voiceRotationKey, rotationIndex);
             }
             session.heartbeat = setInterval(() => heartbeat(session), 15000);
             await applyState(session, state);
@@ -539,7 +638,7 @@
         renderLive(session);
         const turnId = session.state.turnId;
         try {
-            const bytes = await sessionPost(session, `${turn(session)}/speech`, {arrayBuffer: true,
+            const bytes = await sessionPost(session, `${turn(session)}/speech?voice=${session.voice.alias}`, {arrayBuffer: true,
                 headers: {Accept: "audio/wav"}, timeoutMs: 60000});
             if (!current(session) || session.state.turnId !== turnId) return;
             const audio = await session.context.decodeAudioData(bytes);
@@ -554,7 +653,9 @@
                 session.failedSpeech = turnId;
                 session.busy = false;
                 session.recovery = "abandon";
-                session.error = "Không phát được đoạn tiếng. Bạn có thể bỏ qua để tiếp tục.";
+                session.error = error.status === 503
+                    ? "Dịch vụ giọng nói đang tạm gián đoạn. Bạn có thể bỏ qua đoạn này hoặc kết thúc và thử lại sau."
+                    : "Không phát được đoạn tiếng. Bạn có thể bỏ qua để tiếp tục.";
                 renderLive(session);
             }
         }
@@ -818,7 +919,7 @@
         if (!current(session)) return;
         const sessionId = session.state?.sessionId;
         release(session);
-        if (!sessionId) { renderLobby(); root.querySelector("button").focus(); return; }
+        if (!sessionId) { renderLobby(); root.querySelector("#teacher-start-guided").focus(); return; }
         const view = currentView;
         root.innerHTML = '<p role="status">Đang kết thúc buổi luyện…</p>';
         try { await closeRemotely(session); }
@@ -1055,6 +1156,7 @@
     });
 
     document.addEventListener("visibilitychange", () => {
+        if (!visible()) stopVoicePreview();
         const session = live;
         if (!session || session.phase !== "LEARNER" || session.busy || session.recovery === "state") return;
         if (visible()) setupCapture(session);

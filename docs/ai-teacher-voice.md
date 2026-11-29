@@ -4,12 +4,18 @@ AI Teacher và Free Conversation dùng chung một phiên thoại theo lượt t
 
 Tổng kết và Learning Profile dùng kết quả chấm ý của Listening Check làm bằng chứng nghe hiểu. Khi chấm câu trả lời ngắn, Gemini đối chiếu từng ý trong câu hỏi với đoạn đã phát. Nếu câu hỏi yêu cầu cả nơi đến và giờ đi, trả lời đúng một ý được tính đúng một phần. Câu trả lời viết bằng tiếng Việt và yêu cầu giải thích bằng tiếng Việt đều hợp lệ. Nhận xét về diễn đạt hoặc nền tảng ngôn ngữ cần dẫn cụm tiếng Anh cụ thể học viên đã nói.
 
+## Chọn giọng trên web
+
+AI Teacher và Free Conversation dùng chung mục chọn giọng tiếng Anh. Mặc định, mỗi buổi mới chuyển sang một giọng khác, xen kẽ giọng Mỹ và Anh. Học viên có thể chọn một giọng cố định. Trình duyệt ghi nhớ lựa chọn trên thiết bị và dùng cùng giọng cho các lượt tiếng Anh trong buổi. Các lượt giải thích tiếng Việt dùng Ngoc.
+
+Nút **Nghe thử** phát một đoạn MP3 có sẵn. Cả tám giọng đọc cùng một câu để dễ so sánh. Đổi lựa chọn, rời màn hình hoặc bắt đầu buổi sẽ dừng đoạn mẫu. Khi chuẩn bị phát hành với chế độ toàn bộ audio trên S3, xuất bản tám tệp từ `src/main/resources/static/audio/teacher-voices/` qua quy trình S3 hiện có và xác nhận từng đường dẫn `/audio/teacher-voices/<tên-giọng>.mp3` phát được trước khi bật tính năng. [Cấu hình audio trên S3](s3-audio.md)
+
 ## Cấu hình thử nghiệm
 
 Mặc định tính năng tắt. Áp dụng Flyway V57/V58 qua quy trình owner tại môi trường cần thử, sau khi kiểm tra đúng checkout và schema. Core vẫn dùng cờ tắt hạn mức ứng dụng theo chính sách repo. AI emergency stop, xác thực, CSRF, cooldown provider và kiểm tra quyền dữ liệu vẫn có hiệu lực.
 
 - Core có DICTALAB_TEACHER_ENABLED=true và text provider/model khớp registry của AI API. Kiểm tra DICTALAB_AI_TEXT_PROVIDER, DICTALAB_AI_TEXT_MODEL và service token đã cấu hình.
-- AI API có DICTALAB_AI_TEXT_GATEWAY_ENABLED=true, DICTALAB_AI_TEACHER_SPEECH_ENABLED=true trong cấu hình riêng. Kiểm tra model và nguồn Gemini đang dùng nhận được audio inline. Voice dùng cùng registry của AI API và gửi đến máy chủ Google Gemini. Đường dẫn tương thích giao thức của Google có từ openai trong URL và dùng credential Gemini. Cartesia dùng cấu hình đang có với endpoint chính thức. AI Teacher giữ giọng tiếng Anh đã cấu hình và dùng giọng tiếng Việt Ngoc khi cần giải thích bằng tiếng Việt. Các recipe Scenario vẫn thuộc luồng bài nghe.
+- AI API có DICTALAB_AI_TEXT_GATEWAY_ENABLED=true, DICTALAB_AI_TEACHER_SPEECH_ENABLED=true trong cấu hình riêng. Kiểm tra model và nguồn Gemini đang dùng nhận được audio inline. Voice dùng cùng registry của AI API và gửi đến máy chủ Google Gemini. Đường dẫn tương thích giao thức của Google có từ openai trong URL và dùng credential Gemini. Cartesia dùng cấu hình đang có với endpoint chính thức. Client cũ bỏ qua tham số `voice` sẽ nhận giọng tiếng Anh mặc định đã cấu hình.
 - Chạy bằng launcher local chuẩn tại checkout đang được sử dụng cho kiểm thử. Browser/API local dùng tài khoản Scenario Local QA, ID 14. Đăng xuất phiên QA tạm khi xong. Quy trình chạy và tài khoản được mô tả trong [hướng dẫn local](local-development.md).
 
 ## Kiểm thử phát hành

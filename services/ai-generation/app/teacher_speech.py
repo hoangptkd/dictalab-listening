@@ -30,6 +30,17 @@ MAX_TRANSCRIPT_LENGTH = 2000
 SPEECH_TIMEOUT_SECONDS = 25
 # Ngoc is a public Cartesia voice with a native Vietnamese accent.
 TEACHER_VI_VOICE = "097283b8-f785-42e2-bbf0-83738e0be65a"
+# These public Cartesia voices also appear in the approved scenario pairs.
+TEACHER_EN_VOICES = {
+    "skylar": "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4",
+    "daniel": "47c38ca4-5f35-497b-b1a3-415245fb35e1",
+    "gemma": "62ae83ad-4f6a-430b-af41-a9bede9286ca",
+    "archie": "ef191366-f52f-447a-a398-ed8c0f2943a1",
+    "jacqueline": "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc",
+    "kyle": "c961b81c-a935-4c17-bfb3-ba2239de8c2f",
+    "victoria": "dc30854e-e398-4579-9dc8-16f6cb2c19b9",
+    "george": "4bc3cb8c-adb9-4bb8-b5d5-cbbef950b991",
+}
 TRANSCRIPTION_SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}},
                         "required": ["text"], "additionalProperties": False}
 TRANSCRIPTION_INSTRUCTION = (
@@ -46,6 +57,7 @@ _cooldown_until: dict[str, float] = {}
 class TeacherSpeech(StrictModel):
     text: str = Field(min_length=1, max_length=1200)
     language: Literal["en", "vi"]
+    voice: str | None = None
 
 
 def speech_error(status, reason, retry_after=None):
@@ -160,11 +172,15 @@ async def text_to_speech(request: Request):
         raise speech_error(400, "invalid Teacher speech text") from None
     if not payload.text.strip() or "[REDACTED]" in payload.text or redact_string(payload.text) != payload.text:
         raise speech_error(400, "invalid Teacher speech text")
+    if payload.voice is not None and payload.voice not in TEACHER_EN_VOICES:
+        raise speech_error(400, "invalid Teacher speech voice")
     config = CartesiaProvider.configuration(settings)
     locale = payload.language
     if payload.language == "vi":
         config["voice"] = TEACHER_VI_VOICE
         locale = "vi-VN"
+    elif payload.voice is not None:
+        config["voice"] = TEACHER_EN_VOICES[payload.voice]
     async with speech_provider("tts") as (client, deadline):
         audio = await synthesize_wav(payload.text, CartesiaProvider, config, client, deadline, language=locale)
     return Response(content=audio, media_type="audio/wav", headers=NO_STORE)

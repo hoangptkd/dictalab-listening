@@ -124,24 +124,49 @@ def test_stt_destination_contract_and_private_multilingual_response(speech_api, 
     assert settings.selected_provider == "ollama"
 
 
-@pytest.mark.parametrize("language,text", [("en", "At nine."), ("vi", "Chín giờ nhé.")])
-def test_ephemeral_tts_reuses_validated_binary_transport(speech_api, language, text):
+@pytest.mark.parametrize("language,voice,provider_voice", [
+    ("en", None, None),
+    ("en", "skylar", "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"),
+    ("en", "daniel", "47c38ca4-5f35-497b-b1a3-415245fb35e1"),
+    ("en", "gemma", "62ae83ad-4f6a-430b-af41-a9bede9286ca"),
+    ("en", "archie", "ef191366-f52f-447a-a398-ed8c0f2943a1"),
+    ("en", "jacqueline", "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"),
+    ("en", "kyle", "c961b81c-a935-4c17-bfb3-ba2239de8c2f"),
+    ("en", "victoria", "dc30854e-e398-4579-9dc8-16f6cb2c19b9"),
+    ("en", "george", "4bc3cb8c-adb9-4bb8-b5d5-cbbef950b991"),
+    ("vi", None, "097283b8-f785-42e2-bbf0-83738e0be65a"),
+    ("vi", "skylar", "097283b8-f785-42e2-bbf0-83738e0be65a"),
+])
+def test_ephemeral_tts_reuses_validated_binary_transport(speech_api, language, voice, provider_voice):
     client, provider, settings = speech_api
     output = wav_bytes(rate=24000)
+    text = "Chín giờ nhé." if language == "vi" else "At nine."
 
     def respond(request):
         assert str(request.url) == "https://api.cartesia.ai/tts/bytes"
         assert request.headers["Authorization"] == "Bearer tts-test-key"
         payload = json.loads(request.content)
         assert payload["transcript"] == text and payload["language"] == ("vi-VN" if language == "vi" else "en")
-        assert payload["voice"]["id"] == (teacher_speech.TEACHER_VI_VOICE if language == "vi" else settings.cartesia_voice)
+        assert payload["voice"] == {"mode": "id", "id": provider_voice or settings.cartesia_voice}
         assert payload["output_format"] == {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 24000}
         return httpx.Response(200, headers={"Content-Type": "audio/wav"}, content=output)
 
     provider(respond)
-    response = client.post(TTS, json={"text": text, "language": language}, headers=HEADERS)
+    payload = {"text": text, "language": language}
+    if voice is not None:
+        payload["voice"] = voice
+    response = client.post(TTS, json=payload, headers=HEADERS)
     assert response.status_code == 200 and response.content == output
     assert response.headers["Content-Type"] == "audio/wav"
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+
+@pytest.mark.parametrize("voice", ["", "Skylar", "unknown", "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"])
+def test_ephemeral_tts_rejects_invalid_voice_before_provider_request(speech_api, voice):
+    client, provider, _ = speech_api
+    provider(lambda _: pytest.fail("invalid voice reached the provider"))
+    response = client.post(TTS, json={"text": "At nine.", "language": "en", "voice": voice}, headers=HEADERS)
+    assert response.status_code == 400
     assert response.headers["Cache-Control"] == "private, no-store"
 
 
