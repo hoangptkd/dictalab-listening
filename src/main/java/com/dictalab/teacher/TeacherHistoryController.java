@@ -37,7 +37,7 @@ import java.util.Map;
 @ConditionalOnProperty(prefix = "dictalab.teacher", name = "enabled", havingValue = "true")
 class TeacherHistoryController {
     private static final int MAX_GOAL_REQUEST_BYTES = 4096;
-    private static final String SESSION_COLUMNS = "s.id,s.mode,s.topic,s.skill,s.started_at,s.ended_at,s.close_reason,s.summary_status";
+    private static final String SESSION_COLUMNS = "s.id,s.mode,s.transport,s.topic,s.skill,s.started_at,s.ended_at,s.close_reason,s.summary_status";
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final TeacherProfile profile;
@@ -181,6 +181,7 @@ class TeacherHistoryController {
         var result = new LinkedHashMap<String, Object>();
         result.put("sessionId", rs.getString("id"));
         result.put("mode", rs.getString("mode"));
+        result.put("transport", rs.getString("transport"));
         result.put("topic", rs.getString("topic"));
         result.put("skill", rs.getString("skill"));
         result.put("startedAt", rs.getObject("started_at", OffsetDateTime.class).toInstant().toString());

@@ -4275,6 +4275,7 @@
             }
             throw error;
         }
+        if (options.rawResponse) return response;
         if (options.arrayBuffer) return response.arrayBuffer();
         return payload;
     }

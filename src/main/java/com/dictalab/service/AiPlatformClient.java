@@ -5,6 +5,8 @@ import com.dictalab.config.TtsProperties;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
@@ -81,6 +83,21 @@ public class AiPlatformClient {
         if (!text.isTextual() || text.asText().length() > 2000)
             throw new IllegalStateException("Invalid teacher transcription");
         return text.asText().strip();
+    }
+
+    public InputStream openTeacherLive(Map<String, Object> input) throws IOException, InterruptedException {
+        if (!textConfigured() || !"gemini".equals(config.textProvider())) throw new IOException("Gemini Live unavailable");
+        var request = HttpRequest.newBuilder(URI.create(config.baseUrl() + "/v1/teacher/live"))
+                .header("X-Service-Token", config.serviceToken()).header("Content-Type", "application/json")
+                .header("Accept", "application/x-ndjson").timeout(Duration.ofSeconds(8))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(input))).build();
+        var response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        if (response.statusCode() != 200 || !response.headers().firstValue("Content-Type")
+                .orElse("").split(";", 2)[0].equalsIgnoreCase("application/x-ndjson")) {
+            response.body().close();
+            throw new IOException("Gemini Live unavailable");
+        }
+        return response.body();
     }
 
     public byte[] teacherSpeech(String text, String language, String voice) {

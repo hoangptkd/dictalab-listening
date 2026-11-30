@@ -173,6 +173,7 @@ dictalab:
     dispatch-delay-ms: 5000
   teacher:
     enabled: ${DICTALAB_TEACHER_ENABLED:false}
+    live-enabled: ${DICTALAB_TEACHER_LIVE_ENABLED:false}
   operational-limits-enabled: ${DICTALAB_OPERATIONAL_LIMITS_ENABLED:false}
   billing:
     enabled: ${DICTALAB_BILLING_ENABLED:false}

@@ -14,6 +14,14 @@ AI Teacher và Free Conversation dùng chung mục chọn giọng tiếng Anh. M
 
 Nút **Nghe thử** phát một đoạn MP3 có sẵn. Cả tám giọng đọc cùng một câu để dễ so sánh. Đổi lựa chọn, rời màn hình hoặc bắt đầu buổi sẽ dừng đoạn mẫu. Khi chuẩn bị phát hành với chế độ toàn bộ audio trên S3, xuất bản tám tệp từ `src/main/resources/static/audio/teacher-voices/` qua quy trình S3 hiện có và xác nhận từng đường dẫn `/audio/teacher-voices/<tên-giọng>.mp3` phát được trước khi bật tính năng. [Cấu hình audio trên S3](s3-audio.md)
 
+## Thử nghiệm Free Conversation với Gemini Live
+
+Thử nghiệm dùng Gemini 3.8 Live trên registry Gemini riêng của AI API. Bật `DICTALAB_TEACHER_LIVE_ENABLED=true` ở Core và `DICTALAB_AI_TEACHER_LIVE_ENABLED=true` ở AI API trên local. Hai cờ mặc định tắt. Sau Flyway V59, mỗi buổi ghi đường thoại đã chọn. Phiên có từ trước dùng đường theo từng bước.
+
+Ở Free Conversation, chọn đường theo từng bước hoặc Gemini Live trước khi bắt đầu. Cả hai dùng cùng mic, điều khiển chốt lượt, trang lịch sử và đường kết thúc buổi. Với Live, AI API mở một WebSocket Gemini cho mỗi lượt và gửi ngữ cảnh gần. Trình duyệt nhận PCM theo từng phần qua Core. Mic chỉ mở sau khi đoạn phát kết thúc và Core nhận xác nhận. Core lưu transcript khi provider hoàn thành lượt. Phiên Live dùng giọng của Gemini và chưa có Knowledge Card.
+
+Để so hai đường, dùng cùng chủ đề và WAV, đo từ lúc gửi lượt đến lúc Web Audio bắt đầu phát, rồi đo thêm thời điểm mic mở lại. Ghi riêng nội dung phản hồi, thời lượng lời nói và tổng số lượt cần gửi lại. TTS và Listening Check của AI Teacher dùng quy trình hiện tại.
+
 ## Cấu hình thử nghiệm
 
 Mặc định tính năng tắt. Áp dụng Flyway V57/V58 qua quy trình owner tại môi trường cần thử, sau khi kiểm tra đúng checkout và schema. Core vẫn dùng cờ tắt hạn mức ứng dụng theo chính sách repo. AI emergency stop, xác thực, CSRF, cooldown provider và kiểm tra quyền dữ liệu vẫn có hiệu lực.

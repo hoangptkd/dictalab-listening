@@ -97,8 +97,121 @@
         };
     }
 
+    function livePlayer(context) {
+        const sources = new Set();
+        let end = 0;
+        let finished = false;
+        let cancelled = false;
+        let timer;
+        let resolve;
+        const drained = new Promise(done => { resolve = done; });
+        function afterOutput() {
+            if (cancelled || !finished || sources.size) return;
+            const timestamp = context.getOutputTimestamp?.();
+            if (context.state === "closed") {
+                resolve(false);
+            } else if (context.state !== "running" || (timestamp?.performanceTime > 0 && timestamp.contextTime < end)) {
+                timer = setTimeout(afterOutput, 25);
+            } else {
+                resolve(true);
+            }
+        }
+        return {
+            append(base64) {
+                if (cancelled || finished) throw new Error("Audio queue closed");
+                const pcm = atob(base64);
+                if (!pcm.length || pcm.length % 2) throw new Error("Invalid PCM");
+                const audio = context.createBuffer(1, pcm.length / 2, 24000);
+                const samples = audio.getChannelData(0);
+                for (let i = 0; i < samples.length; i++) {
+                    const word = pcm.charCodeAt(i * 2) | pcm.charCodeAt(i * 2 + 1) << 8;
+                    samples[i] = (word << 16 >> 16) / 32768;
+                }
+                const source = context.createBufferSource();
+                const start = end > context.currentTime ? end : context.currentTime + 0.025;
+                source.buffer = audio;
+                source.connect(context.destination);
+                source.onended = () => {
+                    sources.delete(source);
+                    source.disconnect();
+                    if (finished && !sources.size) {
+                        const latency = (context.baseLatency || 0) + (context.outputLatency || 0);
+                        timer = setTimeout(afterOutput, Math.ceil(latency * 1000));
+                    }
+                };
+                try { source.start(start); }
+                catch (error) { source.disconnect(); throw error; }
+                sources.add(source);
+                end = start + audio.duration;
+            },
+            finish() {
+                finished = true;
+                if (!sources.size) {
+                    const latency = (context.baseLatency || 0) + (context.outputLatency || 0);
+                    timer = setTimeout(afterOutput, Math.ceil(latency * 1000));
+                }
+                return drained;
+            },
+            cancel() {
+                cancelled = true;
+                clearTimeout(timer);
+                for (const source of sources) {
+                    source.onended = null;
+                    source.stop();
+                    source.disconnect();
+                }
+                sources.clear();
+                resolve(false);
+            }
+        };
+    }
+
+    async function readLiveVoice(body, onAudio) {
+        const reader = body.getReader();
+        const decoder = new TextDecoder("utf-8", {fatal: true});
+        let pending = "";
+        let audioLength = 0;
+        let state;
+        const limit = 300_000;
+        function line(text) {
+            if (!text.trim()) return;
+            if (state || text.length > limit) throw new Error("Invalid live response");
+            const event = JSON.parse(text);
+            if (typeof event.audio === "string" && event.audio.length > 0) {
+                audioLength += event.audio.length;
+                if (audioLength > 4_000_000) throw new Error("Live audio too long");
+                onAudio(event.audio);
+            } else if (event.state?.phase === "PLAYING" && typeof event.state.turnId === "string") {
+                state = event.state;
+            } else {
+                throw new Error("Live voice unavailable");
+            }
+        }
+        try {
+            while (true) {
+                const {value, done} = await reader.read();
+                pending += decoder.decode(value, {stream: !done});
+                let index;
+                while ((index = pending.indexOf("\n")) !== -1) {
+                    line(pending.slice(0, index));
+                    pending = pending.slice(index + 1);
+                }
+                if (pending.length > limit) throw new Error("Live frame too large");
+                if (done) break;
+            }
+            line(pending);
+            if (!state || !audioLength) throw new Error("Incomplete live response");
+            return state;
+        } catch (error) {
+            void reader.cancel().catch(() => {});
+            throw error;
+        } finally {
+            reader.releaseLock();
+        }
+    }
+
     if (typeof module !== "undefined" && module.exports) {
-        module.exports = {WAV_RATE, MAX_RECORD_MS, makeVad, encodeWav, canCapture, canReplay, playBuffer};
+        module.exports = {WAV_RATE, MAX_RECORD_MS, makeVad, encodeWav, canCapture, canReplay, playBuffer, livePlayer, readLiveVoice};
         return;
     }
 
@@ -131,6 +244,7 @@
     const outcomes = {CORRECT: "Đúng", PARTIAL: "Đúng một phần", INCORRECT: "Chưa đúng", UNGRADED: "Chưa chấm được"};
     const formatDate = new Intl.DateTimeFormat("vi-VN", {dateStyle: "medium", timeStyle: "short"});
     let availability;
+    let liveAvailable = false;
     let currentView;
     let live;
     let lastView;
@@ -198,6 +312,7 @@
 
     function refreshNavigation(signedIn) {
         availability = null;
+        liveAvailable = false;
         setNavigation(false);
         if (signedIn) available().catch(() => {});
     }
@@ -210,7 +325,10 @@
         if (availability) return availability;
         const pending = api("/availability", {redirectOnUnauthorized: false, timeoutMs: 10000}).then(result => {
             const enabled = result?.enabled === true;
-            if (availability === pending) setNavigation(enabled);
+            if (availability === pending) {
+                liveAvailable = enabled && result?.liveEnabled === true;
+                setNavigation(enabled);
+            }
             return enabled;
         }).catch(error => {
             if (availability === pending) availability = null;
@@ -330,6 +448,13 @@
                         <label for="teacher-topic-text">Nhập chủ đề</label>
                         <input id="teacher-topic-text" name="customTopic" type="text" maxlength="200">
                     </div>
+                    ${liveAvailable ? `
+                        <label for="teacher-transport">Cách phát lời AI</label>
+                        <select id="teacher-transport" name="transport" aria-describedby="teacher-transport-hint">
+                            <option value="CHAIN">Chuẩn (Gemini và Cartesia)</option>
+                            <option value="LIVE">Gemini Live (thử nghiệm)</option>
+                        </select>
+                        <p id="teacher-transport-hint" class="teacher-hint">Gemini Live phát theo luồng và dùng giọng của Gemini.</p>` : ""}
                     <button type="submit" class="primary-button">Bắt đầu trò chuyện</button>
                 </form>
             </div>
@@ -363,7 +488,7 @@
         free.addEventListener("submit", event => {
             event.preventDefault();
             const topic = free.elements.topic.value === "custom" ? free.elements.customTopic.value.trim() : free.elements.topic.value;
-            if (topic) start("FREE", topic);
+            if (topic) return start("FREE", topic, liveAvailable && free.elements.transport?.value === "LIVE");
             else free.elements.customTopic.focus();
         });
     }
@@ -374,7 +499,7 @@
                 <header class="teacher-live-header">
                     <div>
                         <h2 id="teacher-live-mode">${modeLabel(mode)}</h2>
-                        <p class="teacher-hint" id="teacher-live-voice">Giọng AI · ${voiceLabel(session.voice)}</p>
+                        <p class="teacher-hint" id="teacher-live-voice">Giọng AI · ${session.liveVoice ? "Gemini Live (thử nghiệm)" : voiceLabel(session.voice)}</p>
                     </div>
                     <button id="teacher-end" type="button" class="text-button">Kết thúc buổi</button>
                 </header>
@@ -428,14 +553,14 @@
         session.ui["voice-status"].focus({preventScroll: true});
     }
 
-    async function start(mode, topic) {
+    async function start(mode, topic, liveVoice = false) {
         if (live) return;
         stopVoicePreview();
         bridge().stopRecordedAudio();
         window.speechSynthesis?.cancel();
-        const rotatesVoice = !preferredVoice;
+        const rotatesVoice = !liveVoice && !preferredVoice;
         const session = {request: new AbortController(), busy: true, phase: "CONNECTING", voice: nextVoice(),
-            manual: root.querySelector("#teacher-initial-record-mode").value === "manual"};
+            liveVoice, manual: root.querySelector("#teacher-initial-record-mode").value === "manual"};
         live = session;
         mountLive(session, mode);
         try {
@@ -488,7 +613,8 @@
         renderLive(session);
         try {
             const state = await api("/sessions", {method: "POST", timeoutMs: 60000,
-                body: {requestId: crypto.randomUUID(), mode, ...(topic ? {topic} : {})}, redirectOnUnauthorized: false});
+                body: {requestId: crypto.randomUUID(), mode, ...(topic ? {topic} : {}),
+                    ...(liveVoice ? {transport: "LIVE"} : {})}, redirectOnUnauthorized: false});
             session.state = state;
             if (!current(session)) {
                 await closeRemotely(session).catch(() => {});
@@ -593,6 +719,10 @@
         try {
             const rawBody = encodeWav(capture.frames, session.context.sampleRate);
             capture.frames.length = 0;
+            if (session.liveVoice) {
+                await fetchLiveSpeech(session, rawBody);
+                return;
+            }
             const state = await api(`${base(session)}/turns`, {method: "POST", rawBody, timeoutMs: 65000,
                 signal: session.request.signal, headers: {"Content-Type": "audio/wav", "X-Request-Id": crypto.randomUUID()}});
             if (current(session)) await applyState(session, state);
@@ -645,7 +775,10 @@
         if (state.phase === "PREPARING" || state.phase === "GRADING") session.recovery = "state";
         if (state.phase === "PLAYING" || state.phase === "SPEECH_READY") session.recovery = "abandon";
         renderLive(session);
-        if (state.phase === "SPEECH_READY") await fetchSpeech(session);
+        if (state.phase === "SPEECH_READY") {
+            if (session.liveVoice) await fetchLiveSpeech(session, new ArrayBuffer(0));
+            else await fetchSpeech(session);
+        }
         if (state.phase === "CHECK" && !canReplay(state, session.buffer)) await resolveCheck(session, "SKIP");
     }
 
@@ -654,6 +787,46 @@
         session.cancelPlayback = null;
         session.speaking = false;
         session.replaying = false;
+    }
+
+    async function fetchLiveSpeech(session, rawBody) {
+        session.busy = true;
+        session.recovery = "";
+        const player = livePlayer(session.context);
+        session.cancelPlayback = player.cancel;
+        renderLive(session);
+        try {
+            const response = await sessionPost(session, `${base(session)}/live`, {
+                rawBody, rawResponse: true, headers: {"Content-Type": "audio/wav",
+                    Accept: "application/x-ndjson", "X-Request-Id": crypto.randomUUID()}, timeoutMs: 50000
+            });
+            if (!response.body || !response.headers.get("Content-Type")?.startsWith("application/x-ndjson"))
+                throw new Error("Gemini Live stream unavailable");
+            const state = await readLiveVoice(response.body, audio => {
+                if (!current(session)) throw new Error("Conversation ended");
+                player.append(audio);
+                if (!session.speaking) {
+                    session.phase = "PLAYING";
+                    session.speaking = true;
+                    renderLive(session);
+                }
+            });
+            if (!current(session) || state.sessionId !== session.state.sessionId) throw new Error("Conversation changed");
+            session.state = state;
+            const played = await player.finish();
+            if (!current(session)) return;
+            if (!played) throw new Error("Gemini Live audio did not finish");
+            session.cancelPlayback = null;
+            session.speaking = false;
+            session.recovery = "";
+            session.buffer = {turnId: state.turnId, completed: true};
+            await acknowledge(session);
+        } catch (error) {
+            if (!current(session)) return;
+            stopPlayback(session);
+            session.failedSpeech = session.state.turnId;
+            uncertain(session, "Gemini Live bị gián đoạn. Hãy kiểm tra trạng thái hoặc kết thúc buổi.");
+        }
     }
 
     async function fetchSpeech(session) {
@@ -725,7 +898,7 @@
         session.busy = true;
         renderLive(session);
         try {
-            const state = await sessionPost(session, `${turn(session)}/played`, {body: {replayAvailable: true}});
+            const state = await sessionPost(session, `${turn(session)}/played`, {body: {replayAvailable: !session.liveVoice}});
             if (current(session)) await applyState(session, state);
         } catch (error) {
             if (current(session)) uncertain(session, "Không xác nhận được đoạn tiếng đã nghe. Hãy kiểm tra trạng thái buổi luyện.");
@@ -733,7 +906,7 @@
     }
 
     async function retry(session) {
-        if (!current(session) || session.busy) return;
+        if (!current(session) || (session.busy && !(session.liveVoice && session.recovery === "play"))) return;
         const action = session.recovery;
         if (action === "play" || action === "mic") {
             try {
@@ -917,7 +1090,7 @@
         ui.send.disabled = !learner || session.busy || !session.capture;
         ui.recovery.hidden = !session.recovery;
         ui.retry.hidden = !session.recovery || session.recovery === "abandon";
-        ui.retry.disabled = session.busy;
+        ui.retry.disabled = session.busy && !(session.liveVoice && session.recovery === "play");
         setText(ui.retry, {state: "Kiểm tra trạng thái", play: "Phát lời AI", mic: "Mở lại mic"}[session.recovery] || "");
         ui.abandon.hidden = !["abandon", "play"].includes(session.recovery);
         ui.abandon.disabled = session.busy;
@@ -1024,7 +1197,7 @@
                 <li class="teacher-panel teacher-history-item">
                     <div><h3><a href="${escape(historyUrl(item.sessionId, filters))}" data-teacher-view="detail"
                         data-session-id="${escape(item.sessionId)}">${escape(item.topic || modeLabel(item.mode))}</a></h3>
-                        <p>${modeLabel(item.mode)}${item.skill ? ` · ${escape(lookup(skills, item.skill))}` : ""}</p></div>
+                        <p>${modeLabel(item.mode)}${item.transport === "LIVE" ? " · Gemini Live" : ""}${item.skill ? ` · ${escape(lookup(skills, item.skill))}` : ""}</p></div>
                     <time datetime="${escape(item.endedAt)}">${dateLabel(item.endedAt)}</time>
                 </li>`).join("")}</ul>
             ${cursor || next ? `<nav aria-label="Phân trang lịch sử" class="teacher-actions teacher-pagination">
@@ -1043,7 +1216,7 @@
         root.innerHTML = `
             <p><a href="${escape(historyUrl(null, historyQuery))}" data-teacher-view="history">← Về lịch sử luyện nói</a></p>
             <div class="teacher-panel teacher-result-heading">
-                <div><h2>${escape(title)}</h2><p>${modeLabel(data.mode)}${data.skill ? ` · ${escape(lookup(skills, data.skill))}` : ""}</p></div>
+                <div><h2>${escape(title)}</h2><p>${modeLabel(data.mode)}${data.transport === "LIVE" ? " · Gemini Live" : ""}${data.skill ? ` · ${escape(lookup(skills, data.skill))}` : ""}</p></div>
                 <time datetime="${escape(data.endedAt)}">${dateLabel(data.endedAt)}</time>
             </div>
             <section class="teacher-panel teacher-result" aria-labelledby="teacher-summary-label">

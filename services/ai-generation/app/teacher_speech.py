@@ -156,16 +156,20 @@ async def transcribe_wav(audio, settings, client, deadline):
 async def speech_to_text(request: Request):
     settings = authorize(request)
     audio = await read_body(request, "audio/wav", MAX_RECORDING_BYTES)
+    validate_recording(audio)
+    # The Gemini pool owns per-account cooldown. Only legacy single-key Gemini needs a local cooldown.
+    async with speech_provider(None if settings.gemini_quota_enabled else "stt") as (client, deadline):
+        text = await transcribe_wav(audio, settings, client, deadline)
+    return JSONResponse({"text": text}, headers=NO_STORE)
+
+
+def validate_recording(audio):
     pcm_bytes = len(audio) - 44
     # Match the capture format exactly, so ancillary RIFF content never leaves the service.
     if (not 2 <= pcm_bytes <= MAX_PCM_BYTES or pcm_bytes % 2
             or audio[:44] != struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", len(audio) - 8, b"WAVE",
                                          b"fmt ", 16, 1, 1, 16000, 32000, 2, 16, b"data", pcm_bytes)):
         raise speech_error(400, "invalid Teacher recording")
-    # The Gemini pool owns per-account cooldown. Only legacy single-key Gemini needs a local cooldown.
-    async with speech_provider(None if settings.gemini_quota_enabled else "stt") as (client, deadline):
-        text = await transcribe_wav(audio, settings, client, deadline)
-    return JSONResponse({"text": text}, headers=NO_STORE)
 
 
 async def read_speech_text(request, model, scope):

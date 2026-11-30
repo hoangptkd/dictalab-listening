@@ -10,6 +10,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -26,17 +27,20 @@ public class TeacherController {
 
     public TeacherController(ObjectProvider<TeacherSessions> service) { this.service = service; }
 
-    record Start(UUID requestId, String mode, String topic) {}
+    record Start(UUID requestId, String mode, String topic, String transport) {}
     record Played(Boolean replayAvailable) {}
     record Resolve(UUID requestId, String action, String choiceId, String answerVi) {}
 
     @GetMapping("/availability")
-    ResponseEntity<Map<String, Boolean>> availability() { return json(Map.of("enabled", service.getIfAvailable() != null)); }
+    ResponseEntity<Map<String, Boolean>> availability() {
+        var teacher = service.getIfAvailable();
+        return json(Map.of("enabled", teacher != null, "liveEnabled", teacher != null && teacher.liveEnabled()));
+    }
 
     @PostMapping("/sessions")
     ResponseEntity<TeacherSessions.State> start(@AuthenticationPrincipal DictaLabPrincipal user, @RequestBody Start input) {
         if (input.requestId() == null) throw TeacherSessions.invalid();
-        return json(sessions().start(user.id(), input.requestId(), input.mode(), input.topic()));
+        return json(sessions().start(user.id(), input.requestId(), input.mode(), input.topic(), input.transport()));
     }
 
     @GetMapping("/sessions/{session}/state")
@@ -48,11 +52,20 @@ public class TeacherController {
     ResponseEntity<TeacherSessions.State> turns(@AuthenticationPrincipal DictaLabPrincipal user, @PathVariable UUID session,
             @RequestHeader("X-Request-Id") UUID requestId, HttpServletRequest request) throws IOException {
         var sessions = sessions();
-        if (request.getContentLengthLong() > MAX) throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE);
-        byte[] wav = request.getInputStream().readNBytes(MAX + 1);
-        if (wav.length > MAX) throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE);
+        byte[] wav = readWav(request);
         validateWav(wav);
         return json(sessions.turn(user.id(), session.toString(), requestId, wav));
+    }
+
+    @PostMapping(path = "/sessions/{session}/live", consumes = "audio/wav", produces = "application/x-ndjson")
+    ResponseEntity<StreamingResponseBody> live(@AuthenticationPrincipal DictaLabPrincipal user, @PathVariable UUID session,
+            @RequestHeader("X-Request-Id") UUID requestId, HttpServletRequest request) throws IOException {
+        var sessions = sessions();
+        byte[] wav = readWav(request);
+        if (wav.length != 0) validateWav(wav);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("X-Accel-Buffering", "no")
+                .contentType(MediaType.parseMediaType("application/x-ndjson"))
+                .body(sessions.live(user.id(), session.toString(), requestId, wav));
     }
 
     @PostMapping(value = "/sessions/{session}/turns/{turn}/speech", produces = "audio/wav")
@@ -106,6 +119,13 @@ public class TeacherController {
     }
 
     private static <T> ResponseEntity<T> json(T value) { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(value); }
+
+    private static byte[] readWav(HttpServletRequest request) throws IOException {
+        if (request.getContentLengthLong() > MAX) throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE);
+        byte[] wav = request.getInputStream().readNBytes(MAX + 1);
+        if (wav.length > MAX) throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE);
+        return wav;
+    }
 
     static void validateWav(byte[] wav) {
         if (wav.length <= HEADER || wav.length > MAX || (wav.length & 1) != 0) throw TeacherSessions.invalid();

@@ -1,0 +1,1 @@
+ALTER TABLE teacher_sessions ADD COLUMN transport VARCHAR(5) NOT NULL DEFAULT 'CHAIN';

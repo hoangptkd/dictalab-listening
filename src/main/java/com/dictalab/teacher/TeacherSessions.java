@@ -1,6 +1,7 @@
 package com.dictalab.teacher;
 
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.http.HttpStatus;
@@ -10,9 +11,15 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -28,6 +35,9 @@ import java.util.regex.Pattern;
 class TeacherSessions {
     private static final String PREPARING = "PREPARING", READY = "SPEECH_READY", PLAYING = "PLAYING",
             LEARNER = "LEARNER", CHECK = "CHECK", GRADING = "GRADING", CLOSED = "CLOSED";
+    private static final int LIVE_MAX_LINE = 32_768, LIVE_MAX_PCM = 960_000;
+    @Value("${dictalab.teacher.live-enabled:false}")
+    private boolean liveEnabled;
     private static final Set<String> SPEECH_VOICES = Set.of(
             "skylar", "daniel", "gemma", "archie", "jacqueline", "kyle", "victoria", "george");
     private static final Pattern LANGUAGE_HELP = Pattern.compile("(?U)\\b(?:là gì|nghĩa|dịch|phát âm|ngữ pháp|cách dùng"
@@ -63,11 +73,16 @@ class TeacherSessions {
         }
     }
 
-    State start(long user, UUID request, String mode, String topic) {
+    boolean liveEnabled() { return liveEnabled; }
+
+    State start(long user, UUID request, String mode, String topic, String transport) {
         if (!Set.of("TEACHER", "FREE").contains(mode == null ? "" : mode)) throw invalid();
+        String engine = transport == null ? "CHAIN" : transport;
+        boolean live = "LIVE".equals(engine);
+        if (!"CHAIN".equals(engine) && (!live || !"FREE".equals(mode) || !liveEnabled)) throw invalid();
         String supplied = topic == null ? "" : topic.strip();
         if (supplied.length() > 200) throw invalid();
-        String fingerprint = hash((mode + "\n" + supplied).getBytes(StandardCharsets.UTF_8));
+        String fingerprint = hash((mode + "\n" + supplied + (live ? "\nLIVE" : "")).getBytes(StandardCharsets.UTF_8));
         var started = transaction(() -> {
             lockOwner(user);
             var old = first("SELECT id,start_fingerprint FROM teacher_sessions WHERE user_id=? AND start_request=?",
@@ -77,17 +92,24 @@ class TeacherSessions {
                 return Map.entry(str(old, "id"), false);
             }
             String id = id();
-            db.update("INSERT INTO teacher_sessions(id,user_id,start_request,start_fingerprint,mode,topic,phase) VALUES (?,?,?,?,?,?,?)",
-                    id, user, request.toString(), fingerprint, mode, supplied, PREPARING);
+            db.update("""
+                    INSERT INTO teacher_sessions(id,user_id,start_request,start_fingerprint,mode,topic,phase,transport)
+                    VALUES (?,?,?,?,?,?,?,?)
+                    """, id, user, request.toString(), fingerprint, mode, supplied, PREPARING, engine);
+            if (live) {
+                String turn = insertTurn(id, lock(user, id), "TEACHER", "READY", null, null, null, null);
+                db.update("UPDATE teacher_sessions SET current_turn=?,phase=? WHERE id=?", turn, READY, id);
+            }
             return Map.entry(id, true);
         });
-        return started.getValue() ? reply(user, started.getKey(), null) : state(user, started.getKey());
+        return started.getValue() && !live ? reply(user, started.getKey(), null) : state(user, started.getKey());
     }
 
     State turn(long user, String sessionId, UUID request, byte[] wav) {
         String fingerprint = hash(wav);
         var claim = transaction(() -> {
             var session = lock(user, sessionId);
+            if ("LIVE".equals(session.get("transport"))) throw conflict();
             var previous = first("SELECT input_fingerprint FROM teacher_turns WHERE session_id=? AND input_request=?",
                     sessionId, request.toString());
             if (previous != null) {
@@ -121,6 +143,121 @@ class TeacherSessions {
         });
         State response = reply(user, sessionId, input);
         return goalUpdated ? response.withGoalUpdate() : response;
+    }
+
+    private record LiveTurn(String id, boolean opening, String topic, long goalVersion) {}
+
+    StreamingResponseBody live(long user, String id, UUID request, byte[] wav) {
+        boolean opening = wav.length == 0;
+        LiveTurn claim = transaction(() -> {
+            var session = lock(user, id);
+            if (!liveEnabled || !"LIVE".equals(session.get("transport"))) throw conflict();
+            require(session, opening ? READY : LEARNER);
+            String turnId = str(session, "current_turn");
+            long goalVersion = 0;
+            if (!opening) {
+                if (first("SELECT id FROM teacher_turns WHERE session_id=? AND input_request=?", id, request.toString()) != null)
+                    throw conflict();
+                turnId = insertTurn(id, session, "LEARNER", "PENDING", null, null, request.toString(), hash(wav));
+                db.update("UPDATE teacher_sessions SET current_turn=NULL WHERE id=?", id);
+                goalVersion = ((Number) profile.context(user).get("goalVersion")).longValue();
+            }
+            phase(id, PREPARING);
+            return new LiveTurn(turnId, opening, str(session, "topic"), goalVersion);
+        });
+        return sink -> forwardLive(user, id, request, wav, claim, sink);
+    }
+
+    private void forwardLive(long user, String id, UUID request, byte[] wav, LiveTurn claim, OutputStream sink) throws IOException {
+        try {
+            var recent = promptTurns(id, 8).stream()
+                    .map(t -> Map.of("role", str(t, "role"), "text", str(t, "text"))).toList();
+            var payload = new LinkedHashMap<String, Object>();
+            payload.put("topic", claim.topic());
+            payload.put("recentTurns", recent);
+            if (!claim.opening()) payload.put("audioBase64", Base64.getEncoder().encodeToString(wav));
+            try (var input = new BufferedInputStream(ai.openLive(user, payload))) {
+                int bytes = 0;
+                byte[] line;
+                while ((line = liveLine(input)) != null) {
+                    if (line.length == 0) continue;
+                    var msg = json.readTree(line);
+                    if (msg.has("audio")) {
+                        String audio = field(msg, "audio", LIVE_MAX_LINE);
+                        int count = Base64.getDecoder().decode(audio).length;
+                        if (count == 0 || (count & 1) != 0 || (bytes += count) > LIVE_MAX_PCM)
+                            throw new IOException("Invalid Live audio");
+                        liveEvent(sink, Map.of("audio", audio));
+                    } else {
+                        String speech = field(msg, "spokenText", 1_000);
+                        String heard = field(msg, "learnerText", 2_000);
+                        if (speech.isEmpty() || (!claim.opening() && heard.isEmpty()) || bytes < 4800)
+                            throw new IOException("Incomplete Live turn");
+                        var state = completeLive(user, id, claim, request, heard, speech);
+                        liveEvent(sink, Map.of("state", state));
+                        return;
+                    }
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException | IOException unavailable) {
+            // No replay of an admitted turn. The client can query state after a disconnect.
+        }
+        failLive(user, id, claim);
+        liveEvent(sink, Map.of("error", true));
+    }
+
+    private State completeLive(long user, String id, LiveTurn claim, UUID request, String heard, String speech) {
+        boolean goalUpdated = transaction(() -> {
+            var session = lock(user, id);
+            require(session, PREPARING);
+            String turnId = claim.id();
+            boolean changed = false;
+            if (claim.opening()) {
+                requireTurn(session, turnId);
+                if (db.update("UPDATE teacher_turns SET turn_text=?,status='PLAYING' WHERE id=? AND status='READY'",
+                        speech, turnId) != 1) throw conflict();
+            } else {
+                if (db.update("UPDATE teacher_turns SET turn_text=?,status='ACCEPTED' WHERE id=? AND status='PENDING'",
+                        heard, turnId) != 1) throw conflict();
+                if (TeacherProfile.requestedGoal(heard, true) != null)
+                    changed = profile.updateVoiceGoal(user, claim.goalVersion(), request.toString(), id, turnId);
+                turnId = insertTurn(id, session, "TEACHER", "PLAYING", speech, null, null, null);
+            }
+            db.update("UPDATE teacher_sessions SET current_turn=?,phase=?,last_seen=CURRENT_TIMESTAMP WHERE id=?",
+                    turnId, PLAYING, id);
+            return changed;
+        });
+        State result = state(user, id);
+        return goalUpdated ? result.withGoalUpdate() : result;
+    }
+
+    private void failLive(long user, String id, LiveTurn claim) {
+        transaction(() -> {
+            var session = lockIfPresent(user, id);
+            if (session != null && PREPARING.equals(session.get("phase"))
+                    && db.update("UPDATE teacher_turns SET status='ABANDONED' WHERE id=? AND status IN ('READY','PENDING')",
+                    claim.id()) == 1) phase(id, LEARNER);
+            return null;
+        });
+    }
+
+    private byte[] liveLine(InputStream input) throws IOException {
+        var line = new ByteArrayOutputStream();
+        for (int value; (value = input.read()) != -1;) {
+            if (value == '\n') return line.toByteArray();
+            if (line.size() == LIVE_MAX_LINE) throw new IOException("Oversized Live frame");
+            line.write(value);
+        }
+        if (line.size() != 0) throw new IOException("Incomplete Live frame");
+        return null;
+    }
+
+    private void liveEvent(OutputStream sink, Map<String, ?> event) throws IOException {
+        sink.write(json.writeValueAsBytes(event));
+        sink.write('\n');
+        sink.flush();
     }
 
     private State reply(long user, String id, String learnerId) {
@@ -178,6 +315,7 @@ class TeacherSessions {
     byte[] speech(long user, String sessionId, String turnId, String voice) {
         var draft = transaction(() -> {
             var session = lock(user, sessionId);
+            if ("LIVE".equals(session.get("transport"))) throw conflict();
             requireTurn(session, turnId);
             if (voice != null && !SPEECH_VOICES.contains(voice)) throw invalid();
             require(session, READY);

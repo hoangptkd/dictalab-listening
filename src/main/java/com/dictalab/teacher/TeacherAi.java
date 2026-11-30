@@ -6,6 +6,8 @@ import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Map;
 
 @Component
@@ -23,6 +25,11 @@ class TeacherAi {
     String transcribe(long owner, byte[] wav) {
         budget.reserve(owner, false);
         return platform.teacherTranscribe(wav);
+    }
+
+    InputStream openLive(long owner, Map<String, Object> input) throws IOException, InterruptedException {
+        budget.reserve(owner, false);
+        return platform.openTeacherLive(input);
     }
 
     byte[] speak(long owner, String text, String language, String voice) {

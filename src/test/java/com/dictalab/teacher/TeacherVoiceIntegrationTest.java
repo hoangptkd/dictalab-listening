@@ -16,9 +16,12 @@ import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -33,7 +36,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(properties = "dictalab.teacher.enabled=true")
+@SpringBootTest(properties = {"dictalab.teacher.enabled=true", "dictalab.teacher.live-enabled=true"})
 @AutoConfigureMockMvc
 class TeacherVoiceIntegrationTest {
     private static final String PATH = "/api/v1/teacher/sessions";
@@ -52,6 +55,71 @@ class TeacherVoiceIntegrationTest {
         stranger = users.save(new AppUser(id() + "@teacher.test", "Other voice fixture", "unused", Instant.now()));
         when(ai.transcribe(eq(owner.getId()), any())).thenReturn("Where should I wait?");
         when(ai.speak(eq(owner.getId()), anyString(), anyString(), nullable(String.class))).thenReturn(wav());
+    }
+
+    @Test void liveFreeStreamsAudioPrivatelyAndWaitsForPlaybackBeforeTakingAnotherTurn() throws Exception {
+        String req = id();
+        var started = request(PATH, Map.of("requestId", req, "mode", "FREE", "transport", "LIVE", "topic", "Travel"), 200);
+        String base = PATH + "/" + as(started, "sessionId");
+        assertThat(as(started, "phase")).isEqualTo("SPEECH_READY");
+        request(PATH, Map.of("requestId", req, "mode", "FREE", "topic", "Travel"), 409);
+        request(PATH, Map.of("requestId", id(), "mode", "TEACHER", "transport", "LIVE"), 400);
+        mvc.perform(post(base + "/live").with(user(DictaLabPrincipal.from(stranger))).with(csrf())
+                .contentType("audio/wav").header("X-Request-Id", id())).andExpect(status().isNotFound());
+        mvc.perform(post(base + "/live").with(user(DictaLabPrincipal.from(owner)))
+                .contentType("audio/wav").header("X-Request-Id", id())).andExpect(status().isForbidden());
+
+        String pcm = Base64.getEncoder().encodeToString(new byte[4_800]);
+        String audio = json.createObjectNode().put("audio", pcm).toString();
+        when(ai.openLive(eq(owner.getId()), anyMap())).thenReturn(liveBody(audio,
+                "{\"learnerText\":\"\",\"spokenText\":\"Welcome to the station!\"}"), liveBody(audio,
+                "{\"learnerText\":\"When does the train leave?\",\"spokenText\":\"Try platform nine.\"}"));
+        var opener = stream(base, id(), new byte[0]);
+        assertThat(opener).contains(audio, "\"phase\":\"PLAYING\"").doesNotContain("Welcome to the station!");
+        mvc.perform(liveRequest(base, id(), wav())).andExpect(status().isConflict());
+        var firstTurn = as(started, "turnId");
+        var firstAck = request(base + "/turns/" + firstTurn + "/played", Map.of("replayAvailable", false), 200);
+        assertThat(as(firstAck, "phase")).isEqualTo("LEARNER");
+
+        String input = id();
+        var nativeReply = stream(base, input, wav());
+        assertThat(nativeReply).contains(audio).doesNotContain("When does the train leave?", "Try platform nine.");
+        String lastTurn = as(json.readTree(nativeReply.lines().toList().get(1)).path("state"), "turnId");
+        request(base + "/turns/" + lastTurn + "/played", Map.of("replayAvailable", false), 200);
+        mvc.perform(liveRequest(base, input, wav())).andExpect(status().isConflict());
+        verify(ai, times(2)).openLive(eq(owner.getId()), anyMap());
+        verify(ai, never()).reply(anyLong(), anyBoolean(), anyMap());
+        verify(ai, never()).transcribe(anyLong(), any());
+        verify(ai, never()).speak(anyLong(), anyString(), anyString(), any());
+        assertThat(db.queryForList("SELECT turn_text FROM teacher_turns WHERE session_id=? ORDER BY turn_seq",
+                String.class, as(started, "sessionId"))).containsExactly(
+                "Welcome to the station!", "When does the train leave?", "Try platform nine.");
+    }
+
+    @Test void failedLiveTurnReturnsToLearnerWithoutReplayingProvider() throws Exception {
+        var started = request(PATH, Map.of("requestId", id(), "mode", "FREE", "transport", "LIVE"), 200);
+        String base = PATH + "/" + as(started, "sessionId");
+        when(ai.openLive(eq(owner.getId()), anyMap())).thenReturn(liveBody("{\"error\":\"timeout\"}"));
+        assertThat(stream(base, id(), new byte[0])).contains("\"error\":true").doesNotContain("\"state\"");
+        mvc.perform(get(base + "/state").with(user(DictaLabPrincipal.from(owner))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.phase").value("LEARNER"));
+        verify(ai).openLive(eq(owner.getId()), anyMap());
+    }
+
+    private static ByteArrayInputStream liveBody(String... frames) {
+        return new ByteArrayInputStream((String.join("\n", frames) + "\n").getBytes(StandardCharsets.UTF_8));
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder liveRequest(String base, String req, byte[] wav) {
+        return post(base + "/live").with(user(DictaLabPrincipal.from(owner))).with(csrf())
+                .contentType("audio/wav").header("X-Request-Id", req).content(wav);
+    }
+
+    private String stream(String base, String req, byte[] wav) throws Exception {
+        var running = mvc.perform(liveRequest(base, req, wav))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.request().asyncStarted()).andReturn();
+        return mvc.perform(asyncDispatch(running)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn().getResponse().getContentAsString();
     }
 
     @Test void exactPlayedTurnOpensPrivateCheckAndMcqIsIdempotent() throws Exception {

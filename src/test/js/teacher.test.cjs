@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const {WAV_RATE, MAX_RECORD_MS, makeVad, encodeWav, canCapture, canReplay, playBuffer} =
+const {WAV_RATE, MAX_RECORD_MS, makeVad, encodeWav, canCapture, canReplay, playBuffer, livePlayer, readLiveVoice} =
     require('../../main/resources/static/js/teacher.js');
 
 const speech = new Float32Array(320).fill(0.055);
@@ -25,7 +25,7 @@ function feed(vad, frame, count, manual) {
     return result;
 }
 
-function teacherPage(preferences = new Map(), speechStatus) {
+function teacherPage(preferences = new Map(), speechStatus, liveResponse) {
     function node() {
         const listeners = new Map();
         return {
@@ -43,7 +43,8 @@ function teacherPage(preferences = new Map(), speechStatus) {
     }
     const root = element('#teacher-content');
     root.querySelector = element;
-    element('#teacher-start-free').elements = {topic: {...node(), value: 'Travel'}, customTopic: node()};
+    element('#teacher-start-free').elements = {topic: {...node(), value: 'Travel'}, customTopic: node(),
+        transport: {...node(), value: 'CHAIN'}};
     const requests = [];
     const previews = [];
     const {context, sources, finished} = speaker();
@@ -69,8 +70,10 @@ function teacherPage(preferences = new Map(), speechStatus) {
             stopRecordedAudio() {},
             async api(url, options) {
                 requests.push({url, options});
-                if (url.endsWith('/availability')) return {enabled: true};
+                if (url.endsWith('/availability')) return {enabled: true, liveEnabled: Boolean(liveResponse)};
                 if (url.endsWith('/sessions')) return {sessionId: 'one', turnId: 'first', phase: 'SPEECH_READY'};
+                if (url.endsWith('/live')) return liveResponse;
+                if (url.endsWith('/played') && !options.body.replayAvailable) return {sessionId: 'one', phase: 'LEARNER'};
                 if (url.endsWith('/played')) return {sessionId: 'one', turnId: 'second', phase: 'SPEECH_READY'};
                 if (speechStatus && url.includes('/speech?')) throw Object.assign(new Error('speech failed'), {status: speechStatus});
                 return new ArrayBuffer(0);
@@ -84,7 +87,8 @@ function teacherPage(preferences = new Map(), speechStatus) {
     }};
     vm.runInNewContext(teacherSource, {
         window, document: {...node(), querySelector: element, visibilityState: 'visible'}, Audio: Sample,
-        AudioContext: window.AudioContext, navigator: {mediaDevices}, AbortController, crypto: {randomUUID: () => 'request'},
+        AudioContext: window.AudioContext, navigator: {mediaDevices}, AbortController, TextDecoder, atob,
+        crypto: {randomUUID: () => 'request'},
         setTimeout: callback => queueMicrotask(callback), setInterval() {}, clearTimeout() {}, clearInterval() {}
     });
     return {...window.DictaLabTeacher, root, element, previews, sources, requests, mediaDevices, window};
@@ -163,6 +167,53 @@ test('unavailable named voice leaves the existing skip and end controls availabl
     assert.equal(page.element('#teacher-abandon').hidden, false);
     assert.ok(page.requests.some(call => call.url.endsWith('/speech?voice=victoria')));
     assert.equal(preferences.has('dictalab.teacher.voice-rotation'), false);
+    page.leave();
+});
+
+function liveResponse(...lines) {
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream({
+        start(controller) {
+            for (const line of lines) controller.enqueue(encoder.encode(line));
+            controller.close();
+        }
+    }), {headers: {'Content-Type': 'application/x-ndjson'}});
+}
+
+test('Free Gemini Live plays before acknowledgment and retains chained as the default', async () => {
+    const chained = teacherPage();
+    await chained.show();
+    assert.doesNotMatch(chained.root.innerHTML, /id="teacher-transport"/);
+    const page = teacherPage(new Map(), null, liveResponse('{"audio":"AAA="}\n',
+        '{"state":{"sessionId":"one","phase":"PLAYING","turnId":"first"}}\n'));
+    await page.show();
+    assert.match(page.root.innerHTML, /value="CHAIN"[^]*value="LIVE"/);
+    const free = page.element('#teacher-start-free');
+    free.elements.transport.value = 'LIVE';
+    const start = free.dispatch('submit', {preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+    const request = page.requests.find(call => call.url.endsWith('/sessions'));
+    assert.equal(request.options.body.transport, 'LIVE');
+    assert.equal(page.requests.find(call => call.url.endsWith('/live')).options.rawBody.byteLength, 0);
+    assert.equal(page.sources.length, 1);
+    assert.match(page.element('#teacher-voice-status').textContent, /Mic tắt/);
+    assert.equal(page.requests.some(call => call.url.endsWith('/played')), false);
+    page.sources[0].onended();
+    await start;
+    assert.equal(page.requests.find(call => call.url.endsWith('/played')).options.body.replayAvailable, false);
+    assert.equal(page.requests.some(call => call.url.includes('/speech?')), false);
+    page.leave();
+});
+
+test('interrupted Gemini Live audio stops without acknowledgment or chained fallback', async () => {
+    const page = teacherPage(new Map(), null, liveResponse('{"audio":"AAA="}\n', '{"error":true}\n'));
+    await page.show();
+    const free = page.element('#teacher-start-free');
+    free.elements.transport.value = 'LIVE';
+    await free.dispatch('submit', {preventDefault() {}});
+    assert.equal(page.sources[0].stopped, true);
+    assert.match(page.element('#teacher-live-error').textContent, /Gemini Live bị gián đoạn/);
+    assert.equal(page.requests.some(call => call.url.endsWith('/played') || call.url.includes('/speech?')), false);
     page.leave();
 });
 
@@ -324,8 +375,15 @@ function speaker() {
     const context = {
         currentTime: 4, state: 'running', destination: {},
         getOutputTimestamp: () => ({contextTime: outputTime, performanceTime: 10}),
+        createBuffer(channels, size, rate) {
+            assert.equal(channels, 1);
+            assert.equal(rate, 24000);
+            const data = new Float32Array(size);
+            return {duration: size / rate, getChannelData: () => data};
+        },
         createBufferSource() {
-            const source = {connect() {}, disconnect() {}, start() {}, stop() { this.onended?.(); }};
+            const source = {connect() {}, disconnect() {}, start(time) { this.startTime = time; },
+                stop() { this.stopped = true; this.onended?.(); }};
             sources.push(source);
             return source;
         }
@@ -361,6 +419,26 @@ test('cancel before device output completion cannot become a natural end', async
     stop();
     await new Promise(resolve => setTimeout(resolve, 35));
     assert.equal(completed, 0);
+});
+
+test('Gemini Live decodes split NDJSON, queues contiguous PCM, and waits for output', async () => {
+    const {context, sources, finished} = speaker();
+    const player = livePlayer(context);
+    const response = liveResponse('{"aud', 'io":"AIAA', 'QA=="}\n{"audio":"AAA="}\n{"state":{"phase":"PL', 'AYING","turnId":"turn"}}');
+    const state = await readLiveVoice(response.body, player.append);
+    assert.equal(state.turnId, 'turn');
+    assert.equal(sources.length, 2);
+    assert.deepEqual(Array.from(sources[0].buffer.getChannelData(0)), [-1, 0.5]);
+    assert.equal(sources[1].startTime, sources[0].startTime + sources[0].buffer.duration);
+    let drained = false;
+    const played = player.finish().then(ok => { drained = ok; });
+    sources[0].onended();
+    sources[1].onended();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(drained, false);
+    finished(10);
+    await played;
+    assert.equal(drained, true);
 });
 
 test('audio worklet emits fixed mono frames across render quantum boundaries', () => {

@@ -65,7 +65,9 @@ app.include_router(job_router)
 from .text_gateway import router as text_router
 app.include_router(text_router)
 from .teacher_speech import cartesia_router as cartesia_tts_router, router as teacher_speech_router
+from .teacher_live import router as teacher_live_router
 app.include_router(teacher_speech_router)
+app.include_router(teacher_live_router)
 app.include_router(cartesia_tts_router)
 from .provider_admin import cartesia_router, router as provider_admin_router
 app.include_router(provider_admin_router)

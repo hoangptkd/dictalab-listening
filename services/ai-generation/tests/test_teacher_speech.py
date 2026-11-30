@@ -11,7 +11,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main, provider_registry, teacher_speech
+from app import main, provider_registry, teacher_live, teacher_speech
 from app.config import GEMINI_COMPLETIONS_URL, GeminiSource, Settings
 from app.gemini_pool import quota_store
 
@@ -20,6 +20,7 @@ HEADERS = {"X-Service-Token": TOKEN}
 WAV_HEADERS = {**HEADERS, "Content-Type": "audio/wav"}
 STT = "/v1/teacher/speech-to-text"
 TTS = "/v1/teacher/text-to-speech"
+LIVE = "/v1/teacher/live"
 CARTESIA_WAV = "/v1/tts/cartesia/wav"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
@@ -87,6 +88,85 @@ def test_speech_auth_and_validation_precede_provider(speech_api):
                  {"text": "abc", "language": "en", "voice": "unsafe"}, {"text": "test@example.com", "language": "en"}):
         reply = client.post(TTS, json=text, headers=HEADERS)
         assert reply.status_code == 400 and "test@example.com" not in reply.text
+
+
+@pytest.mark.parametrize("opener", (True, False))
+def test_live_uses_managed_upstream_and_only_emits_terminal_transcripts(speech_api, monkeypatch, opener, caplog):
+    client, _, settings = speech_api
+    payload = {"topic": "Train tickets", "recentTurns": [{"role": "TEACHER", "text": "Which train?"}]}
+    pcm = b"\x02\x01" * 8_000
+    wav = wav_bytes(frames=4_100)
+    if not opener:
+        payload["audioBase64"] = base64.b64encode(wav).decode()
+    outcome, sent = [], []
+    source = gemini_source("live")
+    store = type("Quota", (), {"report": lambda self, *args: outcome.append(args)})()
+    replies = iter([
+        {"setupComplete": {}},
+        {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000",
+            "data": base64.b64encode(pcm).decode()}}]},
+            "inputTranscription": {"text": "" if opener else "Hỏi vé train nhé."}}},
+        {"serverContent": {"turnComplete": True, "outputTranscription": {"text": "Which day works for you?"}}},
+    ])
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def recv(self):
+            return json.dumps(next(replies))
+
+        async def send(self, message):
+            sent.append(json.loads(message))
+
+    def connection(url, **options):
+        assert url == teacher_live.LIVE_URL
+        assert options["additional_headers"] == {"x-goog-api-key": source.api_key}
+        assert options["proxy"] is None and options["logger"].disabled
+        return Socket()
+
+    monkeypatch.setattr(teacher_live, "reserve_source", lambda *_: (store, source))
+    monkeypatch.setattr(teacher_live, "DirectConnection", connection)
+    assert client.post(LIVE, json=payload).status_code == 401
+    assert client.post(LIVE, headers=HEADERS, json=payload).status_code == 503
+    assert not sent
+    settings.teacher_live_enabled = True
+    assert client.post(LIVE, headers=HEADERS,
+                       json={**payload, "audioBase64": base64.b64encode(wav_bytes(rate=24000)).decode()}).status_code == 400
+    assert not sent
+    response = client.post(LIVE, headers=HEADERS, json=payload)
+    assert response.status_code == 200 and response.headers["X-Accel-Buffering"] == "no"
+    assert response.headers["Cache-Control"] == "private, no-store"
+    events = [json.loads(line) for line in response.iter_lines()]
+    assert len(events) == 3 and all(set(line) == {"audio"} for line in events[:-1])
+    assert b"".join(base64.b64decode(line["audio"]) for line in events[:-1]) == pcm
+    assert events[-1] == {"learnerText": "" if opener else "Hỏi vé train nhé.", "spokenText": "Which day works for you?"}
+    assert sent[0]["setup"]["realtimeInputConfig"] == {
+        "automaticActivityDetection": {"disabled": True}, "activityHandling": "NO_INTERRUPTION"}
+    if opener:
+        assert set(sent[1]["realtimeInput"]) == {"text"}
+    else:
+        assert sent[1] == {"realtimeInput": {"activityStart": {}}}
+        assert sent[-1] == {"realtimeInput": {"activityEnd": {}}}
+        assert b"".join(base64.b64decode(item["realtimeInput"]["audio"]["data"]) for item in sent[2:-1]) == wav[44:]
+    assert outcome == [(source, "success", 0)]
+    assert "Which day works for you?" not in caplog.text and source.api_key not in caplog.text
+
+
+def test_live_quota_uses_official_registry_keys_and_a_distinct_model_bucket(speech_api):
+    _, _, configured = speech_api
+    good = gemini_source("official")
+    ignored = gemini_source("alternate", url="https://example.com/chat/completions")
+    settings = configured.model_copy(update={"ai_provider_config_source": "database",
+        "registry_ownership": "private", "cloud_providers": [ignored, good]})
+    settings._registry_snapshot = True
+    store, source = teacher_live.reserve_source(settings, 100)
+    assert source.id == good.id and source.model == teacher_live.LIVE_MODEL
+    assert store.execute(source, op="status")[:3] == [1, 100, 1]
+    assert store.execute(good, op="status")[:3] == [0, 0, 0]
 
 
 def test_stt_destination_contract_and_private_multilingual_response(speech_api, caplog, monkeypatch):

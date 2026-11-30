@@ -129,6 +129,7 @@ class Settings(BaseSettings):
     evaluation_directory: str = "data/scenario-evaluation"
     text_gateway_enabled: bool = False
     teacher_speech_enabled: bool = False
+    teacher_live_enabled: bool = False
     model_serving_url: str = "http://127.0.0.1:8093"
     model_serving_token: str = Field(default="", repr=False)
     # Conservative admission reservations, not provider invoices. Zero disables cloud demo.
